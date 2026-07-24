@@ -1,0 +1,181 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "dub-machine"
+version = "0.1.0"
+description = "Local, segment-based expressive dubbing workstation"
+readme = "README.md"
+requires-python = ">=3.11,<3.14"
+license = { text = "MIT" }
+dependencies = [
+  "aiosqlite>=0.20,<1",
+  "fastapi>=0.115,<1",
+  "numpy>=1.26,<3",
+  "pydantic>=2.10,<3",
+  "pydantic-settings>=2.7,<3",
+  "scipy>=1.14,<2",
+  "soundfile>=0.13,<1",
+  "uvicorn[standard]>=0.34,<1",
+]
+
+[project.optional-dependencies]
+analysis = [
+  "librosa>=0.11,<1",
+  "scikit-learn>=1.5,<2",
+  "silero-vad>=6.2,<7",
+  "torchcrepe>=0.0.24,<1",
+]
+dev = [
+  "httpx>=0.28,<1",
+  "pytest>=8.3,<9",
+  "pytest-asyncio>=0.25,<1",
+  "pytest-cov>=6,<7",
+  "ruff>=0.9,<1",
+]
+mlx = [
+  "huggingface-hub>=1,<2",
+  "mlx-audio>=0.2,<1",
+  "mlx-lm>=0.21,<1",
+  "mlx-whisper>=0.4,<1",
+]
+moss = [
+  "huggingface-hub>=1,<2",
+  "mlx-audio>=0.2,<1",
+]
+package = [
+  "pyinstaller>=6.21,<7",
+]
+evaluation = [
+  "huggingface-hub>=0.19.3,<1",
+  "sherpa-onnx>=1.12,<2",
+]
+diarization = [
+  "pyannote-audio>=4,<5",
+]
+comet = [
+  "huggingface-hub>=0.19.3,<1",
+  "unbabel-comet>=2.2,<3",
+]
+translategemma = [
+  "accelerate>=1,<2",
+  "huggingface-hub>=0.34,<2",
+  "torch>=2.8,<3",
+  "transformers>=5,<6",
+]
+vc = ["chatterbox-tts>=0.1,<1"]
+
+[tool.uv]
+conflicts = [
+  [
+    { extra = "mlx" },
+    { extra = "vc" },
+  ],
+  [
+    { extra = "moss" },
+    { extra = "vc" },
+  ],
+  [
+    { extra = "comet" },
+    { extra = "diarization" },
+  ],
+  [
+    { extra = "diarization" },
+    { extra = "vc" },
+  ],
+  [
+    { extra = "mlx" },
+    { extra = "moss" },
+  ],
+  [
+    { extra = "mlx" },
+    { extra = "evaluation" },
+  ],
+  [
+    { extra = "mlx" },
+    { extra = "diarization" },
+  ],
+  [
+    { extra = "mlx" },
+    { extra = "comet" },
+  ],
+  [
+    { extra = "moss" },
+    { extra = "evaluation" },
+  ],
+  [
+    { extra = "moss" },
+    { extra = "diarization" },
+  ],
+  [
+    { extra = "moss" },
+    { extra = "comet" },
+  ],
+  [
+    { extra = "vc" },
+    { extra = "evaluation" },
+  ],
+  [
+    { extra = "vc" },
+    { extra = "comet" },
+  ],
+  [
+    { extra = "evaluation" },
+    { extra = "diarization" },
+  ],
+  [
+    { extra = "evaluation" },
+    { extra = "comet" },
+  ],
+  [
+    { extra = "translategemma" },
+    { extra = "mlx" },
+  ],
+  [
+    { extra = "translategemma" },
+    { extra = "moss" },
+  ],
+  [
+    { extra = "translategemma" },
+    { extra = "vc" },
+  ],
+  [
+    { extra = "translategemma" },
+    { extra = "evaluation" },
+  ],
+  [
+    { extra = "translategemma" },
+    { extra = "diarization" },
+  ],
+  [
+    { extra = "translategemma" },
+    { extra = "comet" },
+  ],
+]
+
+[project.scripts]
+dub-api = "apps.api.main:run"
+dub-worker = "apps.api.jobs.runner:run"
+dub-line = "dubcore.cli:line_main"
+dub-benchmark = "dubcore.cli:benchmark_main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["apps", "dubcore", "workers"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-markers"
+markers = [
+  "integration: exercises multiple application layers",
+  "requires_ffmpeg: requires ffmpeg and ffprobe",
+  "model: downloads or runs heavyweight models",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
+ignore = ["E501", "B008"]

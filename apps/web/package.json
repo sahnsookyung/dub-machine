@@ -1,0 +1,34 @@
+{
+  "name": "dub-machine-web",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1",
+    "build": "tsc --noEmit -p tsconfig.app.json && tsc --noEmit -p tsconfig.node.json && vite build",
+    "preview": "vite preview --host 127.0.0.1",
+    "test": "vitest run",
+    "test:e2e": "playwright test"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "2.8.0",
+    "@tauri-apps/plugin-dialog": "2.4.0",
+    "@vitejs/plugin-react": "6.0.4",
+    "vite": "8.1.5",
+    "react": "19.2.8",
+    "react-dom": "19.2.8",
+    "wavesurfer.js": "7.12.11"
+  },
+  "devDependencies": {
+    "@types/react": "19.2.17",
+    "@types/react-dom": "19.2.3",
+    "@axe-core/playwright": "4.10.2",
+    "@playwright/test": "1.61.1",
+    "@testing-library/jest-dom": "6.8.0",
+    "@testing-library/react": "16.3.0",
+    "@testing-library/user-event": "14.6.1",
+    "jsdom": "26.1.0",
+    "typescript": "7.0.2",
+    "vitest": "3.2.7"
+  }
+}

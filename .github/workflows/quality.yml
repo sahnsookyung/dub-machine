@@ -1,0 +1,79 @@
+name: Quality
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - name: Install FFmpeg
+        run: sudo apt-get update && sudo apt-get install --yes ffmpeg
+      - name: Install Python dependencies
+        run: uv sync --frozen --extra dev --extra analysis
+      - name: Lint and format
+        run: uv run ruff check . && uv run ruff format --check .
+      - name: Run Python tests
+        run: uv run pytest
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+      - name: Install editor dependencies
+        working-directory: apps/web
+        run: npm ci
+      - name: Test, build, and audit editor
+        working-directory: apps/web
+        run: npm test && npm run build && npm audit --audit-level=high
+      - name: Install Playwright browser
+        working-directory: apps/web
+        run: npx playwright install --with-deps chromium
+      - name: Run accessible browser workflow
+        working-directory: apps/web
+        run: npm run test:e2e
+
+  macos-package:
+    runs-on: macos-14
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: |
+            apps/web/package-lock.json
+            apps/desktop/package-lock.json
+      - name: Install Rust quality components
+        run: rustup component add rustfmt clippy
+      - name: Test desktop lifecycle
+        working-directory: apps/desktop/src-tauri
+        run: cargo fmt --check && cargo test && cargo clippy --all-targets -- -D warnings
+      - name: Build app and DMG
+        run: ./scripts/build-macos-app.sh
+      - name: Verify packaged app and API
+        run: |
+          codesign --verify --deep --strict --verbose=2 \
+            "apps/desktop/src-tauri/target/release/bundle/macos/Dub Machine.app"
+          find apps/desktop/src-tauri/target/release/bundle/dmg \
+            -name '*.dmg' -exec hdiutil verify {} \;
+          ./scripts/smoke-packaged-api.sh

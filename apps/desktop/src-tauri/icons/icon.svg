@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <rect width="1024" height="1024" rx="224" fill="#11120f"/>
+  <path d="M128 298h768v428H128z" fill="#191b17" stroke="#30332d" stroke-width="20"/>
+  <path d="M166 512c67-146 121 146 188 0s121 146 188 0 121 146 188 0 67 0 128 0"
+        fill="none" stroke="#d9ff56" stroke-width="34" stroke-linecap="round"/>
+  <path d="M407 222 317 802M707 222 617 802" stroke="#ecebe5" stroke-width="28"
+        stroke-linecap="round"/>
+  <text x="512" y="574" text-anchor="middle" fill="#ecebe5"
+        font-family="SFMono-Regular,Menlo,monospace" font-size="206" font-weight="700">D/M</text>
+</svg>

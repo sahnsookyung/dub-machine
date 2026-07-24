@@ -1,0 +1,7 @@
+{
+  "bundle": {
+    "resources": {
+      "../../../.build/pyinstaller-dist/dub-api": "dub-api-runtime"
+    }
+  }
+}

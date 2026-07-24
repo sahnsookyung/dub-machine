@@ -1,0 +1,47 @@
+{
+  "schema_version": 2,
+  "pack_id": "evaluation",
+  "title": "Licensed translation evaluation",
+  "description": "Optional, terms-governed translation candidates and independent COMET-family evaluators. Human listening remains authoritative.",
+  "components": {
+    "translation.translategemma_12b": {
+      "repository": "google/translategemma-12b-it",
+      "revision": "d1b225e1caa17f1ddc7e62065d8637d0923f34e2",
+      "license": "gemma",
+      "adapter": "transformers_translategemma",
+      "runtime": "evaluation",
+      "terms_url": "https://huggingface.co/google/translategemma-12b-it",
+      "terms_digest": "f41d1046eb89fed845ae6086cf7db20e415a8a40ca1dc0e174708c85c64f5a58",
+      "requires_acceptance": true,
+      "supported_languages": ["ko", "en", "ja"],
+      "capabilities": ["literal_translation"],
+      "estimated_peak_memory_gb": 26.0
+    },
+    "evaluation.cometkiwi": {
+      "repository": "Unbabel/wmt22-cometkiwi-da",
+      "revision": "1ad785194e391eebc6c53e2d0776cada8f83179a",
+      "license": "cc-by-nc-sa-4.0",
+      "adapter": "unbabel_comet",
+      "runtime": "evaluation",
+      "terms_url": "https://huggingface.co/Unbabel/wmt22-cometkiwi-da",
+      "terms_digest": "a33c5cf1e9c07deb54fe4b177c021ebfdedd6a0839cf82b34f98f4511203603d",
+      "requires_acceptance": true,
+      "supported_languages": ["ko", "en", "ja"],
+      "capabilities": ["quality_estimation"],
+      "estimated_peak_memory_gb": 5.0
+    },
+    "evaluation.xcomet_xl": {
+      "repository": "Unbabel/XCOMET-XL",
+      "revision": "6a123c5e8e6dccab25e5fcffa3c8b417abadb462",
+      "license": "cc-by-nc-sa-4.0",
+      "adapter": "unbabel_comet",
+      "runtime": "evaluation",
+      "terms_url": "https://huggingface.co/Unbabel/XCOMET-XL",
+      "terms_digest": "7233b807448b65c654e62d36b73221b0fa8cd1527659322277905b7ea7f8a431",
+      "requires_acceptance": true,
+      "supported_languages": ["ko", "en", "ja"],
+      "capabilities": ["translation_evaluation", "error_spans"],
+      "estimated_peak_memory_gb": 12.0
+    }
+  }
+}

@@ -1,0 +1,26 @@
+{
+  "name": "single-case schema example (not a release corpus)",
+  "cases": [
+    {
+      "id": "tense_001",
+      "source_audio": "/absolute/path/to/consented/source_ko.wav",
+      "source_language": "ko",
+      "target_language": "en",
+      "source_text": "너는 그걸 다 보고 죽어야 돼.",
+      "target_text": "You have to live long enough to see it all.",
+      "target_duration_ms": 2630,
+      "actor_id": "actor_anna",
+      "actor_reference_id": "reference_tense_03",
+      "actor_reference": "/absolute/path/to/consented/actor_en.wav",
+      "style": "tense",
+      "relationship": "adversaries",
+      "register": "controlled threat",
+      "lip_constraints": "close-up; keep the final labial closure",
+      "forbidden_terms": [],
+      "proper_nouns": [],
+      "target_emphasis_words": ["all"],
+      "routes": ["two_stage", "direct"],
+      "seeds": [17, 41]
+    }
+  ]
+}

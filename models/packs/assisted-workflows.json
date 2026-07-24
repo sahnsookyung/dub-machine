@@ -1,0 +1,34 @@
+{
+  "schema_version": 2,
+  "pack_id": "assisted-workflows",
+  "title": "Assisted dialogue preparation",
+  "description": "Opt-in diarization and text-guided separation previews. Results never alter production inputs without an explicit approval record.",
+  "components": {
+    "diarization.pyannote_community_1": {
+      "repository": "pyannote/speaker-diarization-community-1",
+      "revision": "3533c8cf8e369892e6b79ff1bf80f7b0286a54ee",
+      "license": "cc-by-4.0",
+      "adapter": "pyannote_pipeline",
+      "runtime": "evaluation",
+      "terms_url": "https://huggingface.co/pyannote/speaker-diarization-community-1",
+      "terms_digest": "2db91f9265bd81f1653ff088b5bff22bf6aebebea03328513af65501643f8a31",
+      "requires_acceptance": true,
+      "supported_languages": ["ko", "en", "ja"],
+      "capabilities": ["speaker_diarization", "exclusive_diarization"],
+      "estimated_peak_memory_gb": 4.0
+    },
+    "separation.sam_audio": {
+      "repository": "mlx-community/sam-audio-large",
+      "revision": "a3e529408663b65cb418584036db8f7209a80ced",
+      "license": "sam-audio",
+      "adapter": "mlx_sam_audio",
+      "runtime": "mlx",
+      "terms_url": "https://huggingface.co/mlx-community/sam-audio-large",
+      "terms_digest": "8e979ec5ba6f13f92564c18ab29fb305cceb0345dd2b6509a901502974e0d934",
+      "requires_acceptance": true,
+      "supported_languages": ["ko", "en", "ja"],
+      "capabilities": ["text_guided_separation"],
+      "estimated_peak_memory_gb": 18.0
+    }
+  }
+}

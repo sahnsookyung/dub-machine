@@ -1,0 +1,256 @@
+{
+  "schema_version": 2,
+  "resolved_at": "2026-07-23T00:00:00Z",
+  "asr": {
+    "repository": "mlx-community/whisper-large-v3-turbo-asr-fp16",
+    "revision": "624c19c9af5603fa73b83bce14d4aeea96156d18",
+    "license": "MIT",
+    "adapter": "mlx_whisper",
+    "runtime": "mlx",
+    "supported_languages": ["ko", "en", "ja"],
+    "capabilities": ["asr", "word_timestamps"],
+    "estimated_peak_memory_gb": 3.5
+  },
+  "translation": {
+    "repository": "mlx-community/Qwen3-8B-4bit",
+    "revision": "545dc4251c05440727734bcd94334791f6ab0192",
+    "license": "Apache-2.0",
+    "adapter": "mlx_lm",
+    "runtime": "mlx",
+    "quantization": "4bit",
+    "supported_languages": ["ko", "en", "ja"],
+    "capabilities": ["literal_translation", "dubbing_adaptation"],
+    "estimated_peak_memory_gb": 6.5
+  },
+  "donor_tts": {
+    "repository": "mlx-community/Qwen3-TTS-12Hz-1.7B-VoiceDesign-bf16",
+    "revision": "7d3824abff87e49756bb0f83fb5411de75d160c4",
+    "license": "Apache-2.0",
+    "adapter": "mlx_qwen_voice_design",
+    "runtime": "mlx",
+    "quantization": "bf16",
+    "supported_languages": ["ko", "en", "ja"],
+    "capabilities": ["donor_tts", "voice_design"],
+    "estimated_peak_memory_gb": 5.0
+  },
+  "voice_conversion": {
+    "repository": "ResembleAI/chatterbox",
+    "revision": "5bb1f6ee58e50c3b8d408bc82a6d3740c2db6e18",
+    "license": "MIT",
+    "adapter": "chatterbox_vc",
+    "runtime": "chatterbox",
+    "supported_languages": ["ko", "en", "ja"],
+    "capabilities": ["voice_conversion", "watermark"],
+    "estimated_peak_memory_gb": 8.0,
+    "watermark": true
+  },
+  "components": {
+    "vad.energy": {
+      "repository": "local/dub-machine",
+      "revision": "0000000000000000000000000000000000000000",
+      "license": "MIT",
+      "adapter": "energy_vad",
+      "runtime": "app",
+      "supported_languages": ["ko", "en", "ja"],
+      "capabilities": ["vad"],
+      "estimated_peak_memory_gb": 0.1
+    },
+    "vad.silero": {
+      "repository": "mlx-community/silero-vad",
+      "revision": "7bc17f22d3c0451bd3a6cd71e759b009271ff49a",
+      "license": "MIT",
+      "adapter": "mlx_silero_vad",
+      "runtime": "mlx",
+      "supported_languages": ["ko", "en", "ja"],
+      "capabilities": ["vad", "speech_probability"],
+      "estimated_peak_memory_gb": 0.2
+    },
+    "asr.whisper": {
+      "repository": "mlx-community/whisper-large-v3-turbo-asr-fp16",
+      "revision": "624c19c9af5603fa73b83bce14d4aeea96156d18",
+      "license": "MIT",
+      "adapter": "mlx_whisper",
+      "runtime": "mlx",
+      "supported_languages": ["ko", "en", "ja"],
+      "capabilities": ["asr", "word_timestamps", "qa_verifier"],
+      "estimated_peak_memory_gb": 3.5
+    },
+    "asr.qwen3": {
+      "repository": "mlx-community/Qwen3-ASR-1.7B-8bit",
+      "revision": "a8379a2e2f9e313c9292cdf1af4055ab56d50d55",
+      "license": "Apache-2.0",
+      "adapter": "mlx_qwen3_asr",
+      "runtime": "mlx",
+      "quantization": "8bit",
+      "supported_languages": ["ko", "en", "ja"],
+      "capabilities": ["asr"],
+      "estimated_peak_memory_gb": 3.0
+    },
+    "alignment.qwen3": {
+      "repository": "mlx-community/Qwen3-ForcedAligner-0.6B-8bit",
+      "revision": "0e1a68e91d815300c7c9754b2a7639378b23db15",
+      "license": "Apache-2.0",
+      "adapter": "mlx_qwen3_forced_aligner",
+      "runtime": "mlx",
+      "quantization": "8bit",
+      "supported_languages": ["ko", "en", "ja"],
+      "capabilities": ["forced_alignment", "word_anchors", "character_anchors"],
+      "estimated_peak_memory_gb": 1.5
+    },
+    "speaker.eres2netv2": {
+      "repository": "protocolvoice/asr-models",
+      "revision": "5c38f63a48b67384745d7abbe02a4e539ac47868",
+      "license": "Apache-2.0",
+      "adapter": "sherpa_onnx_3d_speaker",
+      "runtime": "evaluation",
+      "supported_languages": ["ko", "en", "ja"],
+      "capabilities": [
+        "speaker_embedding",
+        "speaker_verification",
+        "source_identity_leakage"
+      ],
+      "estimated_peak_memory_gb": 0.5,
+      "model_file": "speaker_embedding_v2.onnx",
+      "file_sha256": "bf1a75b9930474cf3389ef415e6e5d38ca96fea4a3a00f7e301d080a58ee2239"
+    },
+    "speaker.campplus": {
+      "repository": "protocolvoice/asr-models",
+      "revision": "5c38f63a48b67384745d7abbe02a4e539ac47868",
+      "license": "Apache-2.0",
+      "adapter": "sherpa_onnx_3d_speaker",
+      "runtime": "evaluation",
+      "supported_languages": ["ko", "en", "ja"],
+      "capabilities": ["speaker_embedding", "speaker_verification"],
+      "estimated_peak_memory_gb": 0.3,
+      "model_file": "speaker_embedding_camplus.onnx",
+      "file_sha256": "f682b514c05d947ee3fa91cd6ec6c5c7543479a128373fa29b1faedccd21fd11"
+    },
+    "cleanup.deepfilter": {
+      "repository": "mlx-community/DeepFilterNet-mlx",
+      "revision": "220d5dfb7266352272d74c2a7d2025c59e07b391",
+      "license": "MIT",
+      "adapter": "mlx_deepfilternet",
+      "runtime": "mlx",
+      "supported_languages": ["ko", "en", "ja"],
+      "capabilities": ["speech_enhancement", "reference_assistance"],
+      "estimated_peak_memory_gb": 1.0
+    },
+    "translation.qwen3_8b": {
+      "repository": "mlx-community/Qwen3-8B-4bit",
+      "revision": "545dc4251c05440727734bcd94334791f6ab0192",
+      "license": "Apache-2.0",
+      "adapter": "mlx_lm",
+      "runtime": "mlx",
+      "quantization": "4bit",
+      "supported_languages": ["ko", "en", "ja"],
+      "capabilities": ["literal_translation", "dubbing_adaptation"],
+      "estimated_peak_memory_gb": 6.5
+    },
+    "translation.qwen3_5_9b": {
+      "repository": "mlx-community/Qwen3.5-9B-4bit",
+      "revision": "8b2b98c00a6b4d291155e4890773ca8f769aee53",
+      "license": "Apache-2.0",
+      "adapter": "mlx_vlm",
+      "runtime": "mlx",
+      "quantization": "4bit",
+      "supported_languages": ["ko", "en", "ja"],
+      "capabilities": ["literal_translation", "dubbing_adaptation"],
+      "estimated_peak_memory_gb": 7.5
+    },
+    "tts.qwen_voice_design": {
+      "repository": "mlx-community/Qwen3-TTS-12Hz-1.7B-VoiceDesign-bf16",
+      "revision": "7d3824abff87e49756bb0f83fb5411de75d160c4",
+      "license": "Apache-2.0",
+      "adapter": "mlx_qwen_voice_design",
+      "runtime": "mlx",
+      "quantization": "bf16",
+      "supported_languages": ["ko", "en", "ja"],
+      "capabilities": ["donor_tts", "voice_design"],
+      "estimated_peak_memory_gb": 5.0
+    },
+    "vc.chatterbox": {
+      "repository": "ResembleAI/chatterbox",
+      "revision": "5bb1f6ee58e50c3b8d408bc82a6d3740c2db6e18",
+      "license": "MIT",
+      "adapter": "chatterbox_vc",
+      "runtime": "chatterbox",
+      "supported_languages": ["ko", "en", "ja"],
+      "capabilities": ["voice_conversion", "watermark"],
+      "estimated_peak_memory_gb": 8.0,
+      "watermark": true
+    },
+    "tts.chatterbox_direct": {
+      "repository": "ResembleAI/chatterbox",
+      "revision": "5bb1f6ee58e50c3b8d408bc82a6d3740c2db6e18",
+      "license": "MIT",
+      "adapter": "chatterbox_multilingual_v3",
+      "runtime": "chatterbox",
+      "supported_languages": ["ko", "en", "ja"],
+      "capabilities": ["direct_tts", "voice_cloning", "watermark"],
+      "estimated_peak_memory_gb": 8.0,
+      "watermark": true
+    },
+    "tts.moss_local": {
+      "repository": "OpenMOSS-Team/MOSS-TTS-Local-Transformer-v1.5",
+      "revision": "be7766a6735b98bd793f7c79fb720b4d0f5d13b8",
+      "license": "Apache-2.0",
+      "adapter": "mlx_moss_tts",
+      "runtime": "moss",
+      "supported_languages": ["ko", "en", "ja"],
+      "capabilities": ["direct_tts", "voice_cloning", "duration_control"],
+      "estimated_peak_memory_gb": 12.0
+    },
+    "tts.moss_8b": {
+      "repository": "OpenMOSS-Team/MOSS-TTS-v1.5",
+      "revision": "cdd3b911b1585e3f2dbc7775ef10f9926f58850a",
+      "license": "Apache-2.0",
+      "adapter": "mlx_moss_tts",
+      "runtime": "moss",
+      "supported_languages": ["ko", "en", "ja"],
+      "capabilities": ["direct_tts", "voice_cloning", "duration_control"],
+      "estimated_peak_memory_gb": 28.0
+    }
+  },
+  "routes": {
+    "expressive_vc": {
+      "components": {
+        "asr": "asr.whisper",
+        "translation": "translation.qwen3_8b",
+        "donor_tts": "tts.qwen_voice_design",
+        "voice_conversion": "vc.chatterbox"
+      },
+      "supported_language_pairs": ["ko-en", "en-ko", "ko-ja", "ja-ko", "en-ja", "ja-en"],
+      "estimated_peak_memory_gb": 8.0
+    },
+    "direct_chatterbox": {
+      "components": {
+        "asr": "asr.whisper",
+        "translation": "translation.qwen3_8b",
+        "direct_tts": "tts.chatterbox_direct"
+      },
+      "supported_language_pairs": ["ko-en", "en-ko", "ko-ja", "ja-ko", "en-ja", "ja-en"],
+      "estimated_peak_memory_gb": 8.0
+    },
+    "direct_moss_local": {
+      "components": {
+        "asr": "asr.whisper",
+        "translation": "translation.qwen3_8b",
+        "direct_tts": "tts.moss_local"
+      },
+      "experimental": true,
+      "supported_language_pairs": ["ko-en", "en-ko", "ko-ja", "ja-ko", "en-ja", "ja-en"],
+      "estimated_peak_memory_gb": 12.0
+    },
+    "direct_moss_8b": {
+      "components": {
+        "asr": "asr.whisper",
+        "translation": "translation.qwen3_8b",
+        "direct_tts": "tts.moss_8b"
+      },
+      "experimental": true,
+      "supported_language_pairs": ["ko-en", "en-ko", "ko-ja", "ja-ko", "en-ja", "ja-en"],
+      "estimated_peak_memory_gb": 28.0
+    }
+  },
+  "default_route": "expressive_vc"
+}
