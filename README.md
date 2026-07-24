@@ -218,9 +218,7 @@ uv lock --check
 uv run ruff check .
 uv run ruff format --check .
 uv run pytest \
-  --cov=apps \
-  --cov=dubcore \
-  --cov=workers \
+  --cov \
   --cov-report=term-missing \
   --cov-report=xml:coverage.xml
 cd apps/web

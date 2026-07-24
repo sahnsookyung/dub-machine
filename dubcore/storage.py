@@ -25,6 +25,26 @@ def ensure_within(root: Path, candidate: Path) -> Path:
     return candidate
 
 
+def validated_worker_paths(request_path: Path, response_path: Path) -> tuple[Path, Path]:
+    """Validate one-shot worker IPC files against their private request directory."""
+    request = request_path.expanduser().resolve(strict=True)
+    if not request.is_file():
+        raise ValueError(f"worker request is not a file: {request}")
+    configured_root = os.environ.get("DUB_WORKER_ROOT")
+    root = (
+        Path(configured_root).expanduser().resolve(strict=True)
+        if configured_root
+        else request.parent
+    )
+    request = ensure_within(root, request)
+    response = ensure_within(root, response_path.expanduser())
+    if response == request:
+        raise ValueError("worker response path must differ from the request path")
+    if not response.parent.is_dir():
+        raise ValueError(f"worker response directory does not exist: {response.parent}")
+    return request, response
+
+
 def atomic_write_json(path: Path, value: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = json.dumps(value, ensure_ascii=False, indent=2, default=str) + "\n"

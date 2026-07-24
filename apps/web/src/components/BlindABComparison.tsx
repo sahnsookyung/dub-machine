@@ -18,6 +18,12 @@ const emptyRatings = (): RenderRatings => ({
   audio_quality: null,
 });
 
+const chooseFirstOrder = () => {
+  const value = new Uint32Array(1);
+  globalThis.crypto.getRandomValues(value);
+  return value[0] < 0x80000000;
+};
+
 export function BlindABComparison({
   renders,
   onNotice,
@@ -27,7 +33,7 @@ export function BlindABComparison({
 }) {
   const pair = useMemo(() => {
     const values = renders.slice(-2);
-    return Math.random() < 0.5 ? values : values.reverse();
+    return chooseFirstOrder() ? values : values.reverse();
   }, [renders]);
   const [ratings, setRatings] = useState<[RenderRatings, RenderRatings]>([
     emptyRatings(),

@@ -22,6 +22,16 @@ def test_storage_path_and_json_contracts(tmp_path: Path) -> None:
         storage.read_json(array)
     assert storage.safe_component("..") == "file"
     assert storage.safe_component("unsafe name.wav") == "unsafe_name.wav"
+    request = root / "request.json"
+    request.write_text("{}")
+    assert storage.validated_worker_paths(request, root / "response.json") == (
+        request,
+        root / "response.json",
+    )
+    with pytest.raises(ValueError, match="must differ"):
+        storage.validated_worker_paths(request, request)
+    with pytest.raises(ValueError, match="escapes"):
+        storage.validated_worker_paths(request, tmp_path / "response.json")
 
     copy = root / "copy.json"
     copy.write_bytes(inside.read_bytes())

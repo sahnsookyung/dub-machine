@@ -174,7 +174,8 @@ markers = [
 ]
 
 [tool.coverage.run]
-source = ["apps", "dubcore", "workers"]
+source = ["."]
+omit = ["tests/**", "scripts/**"]
 
 [tool.coverage.report]
 fail_under = 90

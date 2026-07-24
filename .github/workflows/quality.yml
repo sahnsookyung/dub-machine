@@ -35,9 +35,7 @@ jobs:
       - name: Run Python tests with enforced coverage
         run: >-
           uv run pytest
-          --cov=apps
-          --cov=dubcore
-          --cov=workers
+          --cov
           --cov-report=term-missing
           --cov-report=xml:coverage.xml
       - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e

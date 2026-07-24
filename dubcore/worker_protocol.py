@@ -233,6 +233,7 @@ class SubprocessWorker:
             response_path = temp_dir / "response.json"
             atomic_write_json(request_path, request.model_dump(mode="json"))
             environment = os.environ.copy()
+            environment["DUB_WORKER_ROOT"] = str(temp_dir.resolve())
             if request.offline:
                 environment["HF_HUB_OFFLINE"] = "1"
                 environment["TRANSFORMERS_OFFLINE"] = "1"

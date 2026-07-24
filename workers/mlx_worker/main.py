@@ -10,7 +10,7 @@ import traceback
 from pathlib import Path
 from typing import Any
 
-from dubcore.storage import atomic_write_json, read_json
+from dubcore.storage import atomic_write_json, read_json, validated_worker_paths
 from dubcore.worker_protocol import WorkerRequest, WorkerResponse, serve_worker
 
 _MODEL_CACHE: dict[tuple[str, str], Any] = {}
@@ -153,7 +153,12 @@ def _forced_alignment(request: WorkerRequest) -> dict[str, Any]:
 
 
 def _extract_json(text: str) -> dict[str, Any]:
-    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", text.strip(), flags=re.MULTILINE)
+    cleaned = re.sub(
+        r"(?:^```(?:json)?\s*|\s*```$)",
+        "",
+        text.strip(),
+        flags=re.MULTILINE,
+    )
     start = cleaned.find("{")
     end = cleaned.rfind("}")
     if start < 0 or end <= start:
@@ -405,4 +410,5 @@ def main() -> None:
         raise SystemExit(serve_worker(HANDLERS, capabilities=sorted(HANDLERS), unload=_unload))
     if arguments.request is None or arguments.response is None:
         parser.error("--request and --response are required without --serve")
-    raise SystemExit(execute(arguments.request, arguments.response))
+    request_path, response_path = validated_worker_paths(arguments.request, arguments.response)
+    raise SystemExit(execute(request_path, response_path))

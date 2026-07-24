@@ -97,6 +97,7 @@ def test_worker_execute_success_and_failure(worker, tmp_path: Path, monkeypatch)
 def test_worker_main_dispatches_file_and_server_modes(worker, tmp_path: Path, monkeypatch) -> None:
     request_path = tmp_path / "request.json"
     response_path = tmp_path / "response.json"
+    request_path.write_text("{}")
     monkeypatch.setattr(worker, "execute", lambda request, response: int(request == request_path))
     monkeypatch.setattr(
         sys, "argv", ["worker", "--request", str(request_path), "--response", str(response_path)]
