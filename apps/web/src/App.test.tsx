@@ -264,8 +264,9 @@ describe("App", () => {
   it("recovers from launch, cancellation, and polling errors", async () => {
     render(<App />);
     await screen.findByRole("heading", { name: "Scene One", level: 1 });
+    const editorLaunch = await screen.findByRole("button", { name: "EDITOR LAUNCH" });
     vi.mocked(api.post).mockRejectedValueOnce(new Error("launch failed"));
-    fireEvent.click(screen.getByRole("button", { name: "EDITOR LAUNCH" }));
+    fireEvent.click(editorLaunch);
     await waitFor(() => expect(screen.getByText("launch failed")).toBeInTheDocument());
 
     fireEvent.click(screen.getByRole("button", { name: "MOCK MEDIA JOB" }));
