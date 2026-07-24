@@ -110,6 +110,11 @@ def test_worker_main_dispatches_file_and_server_modes(worker, tmp_path: Path, mo
     with pytest.raises(SystemExit, match="7"):
         worker.main()
 
+    monkeypatch.setattr(sys, "argv", ["worker"])
+    with pytest.raises(SystemExit) as missing_paths:
+        worker.main()
+    assert missing_paths.value.code == 2
+
 
 def test_mlx_asr_adapters_and_alignment(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr(mlx, "_model_path", lambda _request: "/models/test")

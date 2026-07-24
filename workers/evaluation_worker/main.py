@@ -2,16 +2,19 @@ from __future__ import annotations
 
 import gc
 import math
-import sys
-import traceback
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import soundfile as sf
 
-from dubcore.storage import atomic_write_json, file_sha256, read_json
-from dubcore.worker_protocol import WorkerRequest, WorkerResponse, run_worker_cli, serve_worker
+from dubcore.storage import file_sha256
+from dubcore.worker_protocol import (
+    WorkerRequest,
+    execute_worker_request,
+    run_worker_cli,
+    serve_worker,
+)
 
 _MODEL_CACHE: dict[tuple[str, str], Any] = {}
 
@@ -248,24 +251,7 @@ HANDLERS = {
 
 
 def execute(request_path: Path, response_path: Path) -> int:
-    request = WorkerRequest.model_validate(read_json(request_path))
-    try:
-        handler = HANDLERS.get(request.stage)
-        if handler is None:
-            raise ValueError(f"unsupported evaluation stage: {request.stage}")
-        response = WorkerResponse(request_id=request.request_id, ok=True, result=handler(request))
-        exit_code = 0
-    except Exception as exc:
-        traceback.print_exc(file=sys.stderr)
-        response = WorkerResponse(
-            request_id=request.request_id,
-            ok=False,
-            error=f"{type(exc).__name__}: {exc}",
-            error_type=type(exc).__name__,
-        )
-        exit_code = 1
-    atomic_write_json(response_path, response.model_dump(mode="json"))
-    return exit_code
+    return execute_worker_request(request_path, response_path, HANDLERS, worker_name="evaluation")
 
 
 def main() -> None:

@@ -8,6 +8,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
@@ -551,6 +552,34 @@ def serve_worker(
             )
         print(response.model_dump_json(), flush=True)
     return 0
+
+
+def execute_worker_request(
+    request_path: Path,
+    response_path: Path,
+    handlers: Mapping[str, Callable[[WorkerRequest], dict[str, Any]]],
+    *,
+    worker_name: str,
+) -> int:
+    """Execute one validated file-protocol request with consistent typed errors."""
+    request = WorkerRequest.model_validate(read_json(request_path))
+    try:
+        handler = handlers.get(request.stage)
+        if handler is None:
+            raise ValueError(f"unsupported {worker_name} stage: {request.stage}")
+        response = WorkerResponse(request_id=request.request_id, ok=True, result=handler(request))
+        exit_code = 0
+    except Exception as exc:
+        traceback.print_exc(file=sys.stderr)
+        response = WorkerResponse(
+            request_id=request.request_id,
+            ok=False,
+            error=f"{type(exc).__name__}: {exc}",
+            error_type=type(exc).__name__,
+        )
+        exit_code = 1
+    atomic_write_json(response_path, response.model_dump(mode="json"))
+    return exit_code
 
 
 def run_worker_cli(
