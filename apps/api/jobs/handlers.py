@@ -131,6 +131,13 @@ class JobHandlers:
             self._dependency_cache[cache_key] = dependencies
         return dependencies
 
+    def _analyze_performance(self, path: Path, transcript: Transcript) -> PerformanceProfile:
+        return analyze_performance(
+            path,
+            transcript,
+            prefer_neural=self.settings.model_backend != "demo",
+        )
+
     async def handle(self, job: Job) -> dict[str, Any]:
         if await self.store.is_cancel_requested(job.id):
             raise JobCancelledError("job cancellation requested")
@@ -609,7 +616,7 @@ class JobHandlers:
         source = await self._segment_audio(segment, job.payload.get("media_id"))
         dependencies = self._dependencies_for_project(segment.project_id)
         transcript, segment = await self._load_or_transcribe(segment, source, dependencies)
-        performance = await asyncio.to_thread(analyze_performance, source, transcript)
+        performance = await asyncio.to_thread(self._analyze_performance, source, transcript)
         path = source.parent / "performance.json"
         atomic_write_json(path, performance.model_dump(mode="json"))
         updated = segment.model_copy(
@@ -624,7 +631,7 @@ class JobHandlers:
         source = await self._segment_audio(segment, job.payload.get("media_id"))
         dependencies = self._dependencies_for_project(segment.project_id)
         transcript, segment = await self._load_or_transcribe(segment, source, dependencies)
-        performance = await asyncio.to_thread(analyze_performance, source, transcript)
+        performance = await asyncio.to_thread(self._analyze_performance, source, transcript)
         context = await self._translation_context(segment)
         translate_bundle = getattr(dependencies.translator, "translate_bundle", None)
         literal_pack = str(job.payload.get("literal_pack", "core"))
@@ -878,7 +885,7 @@ class JobHandlers:
             reference = await self.store.get_reference(segment.selected_actor_reference_id)
         if reference is None and segment.target_actor_id:
             actor_references = await self.store.list_references(segment.target_actor_id)
-            performance = await asyncio.to_thread(analyze_performance, source, transcript)
+            performance = await asyncio.to_thread(self._analyze_performance, source, transcript)
             reference = select_reference(actor_references, segment.target_language, performance)
         if reference is None:
             raise LookupError("select an actor reference before rendering")
@@ -896,7 +903,7 @@ class JobHandlers:
         performance = (
             self._load_performance(performance_path)
             if performance_path.is_file()
-            else await asyncio.to_thread(analyze_performance, source, transcript)
+            else await asyncio.to_thread(self._analyze_performance, source, transcript)
         )
         promotions = await self.store.list_route_promotions()
         resolved_route = RouteRegistry(promotions).resolve(
@@ -1009,6 +1016,7 @@ class JobHandlers:
                 target_duration_ms=segment.target_duration_ms,
                 source_text=segment.source_text,
                 source_transcript=transcript,
+                source_performance=performance,
                 target_text=segment.target_text,
                 translation_set=translation_set,
                 route=resolved_route,
@@ -1039,13 +1047,12 @@ class JobHandlers:
         else:
             render = render.model_copy(update={"consent_grant_id": consent_grant.id})
         await self.store.create_render(render)
-        profile = await asyncio.to_thread(analyze_performance, source, transcript)
         await self.store.record_duration_observation(
             language=segment.target_language,
             actor_id=reference.actor_id,
             text=render.translation_candidate.text,
-            speech_rate=profile.speech_rate,
-            intensity=profile.intensity,
+            speech_rate=performance.speech_rate,
+            intensity=performance.intensity,
             duration_ms=render.raw_duration_ms,
             render_id=render.id,
         )

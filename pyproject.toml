@@ -17,6 +17,7 @@ dependencies = [
   "pydantic-settings>=2.7,<3",
   "scipy>=1.14,<2",
   "soundfile>=0.13,<1",
+  "starlette>=1.3.1,<2",
   "uvicorn[standard]>=0.34,<1",
 ]
 
@@ -171,6 +172,17 @@ markers = [
   "requires_ffmpeg: requires ffmpeg and ffprobe",
   "model: downloads or runs heavyweight models",
 ]
+
+[tool.coverage.run]
+source = ["apps", "dubcore", "workers"]
+
+[tool.coverage.report]
+fail_under = 90
+precision = 2
+show_missing = true
+
+[tool.coverage.xml]
+output = "coverage.xml"
 
 [tool.ruff]
 line-length = 100

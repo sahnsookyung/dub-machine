@@ -160,6 +160,7 @@ class WorkstationService:
             styles=payload.styles,
             transcript=payload.transcript,
             clip_id=payload.clip_id,
+            prefer_neural_analysis=self.settings.model_backend != "demo",
         )
         if self.settings.model_backend == "local" and self.settings.evaluation_python.is_file():
             existing_references = await self.store.list_references(actor.id)

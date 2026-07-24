@@ -8,5 +8,23 @@ export default defineConfig({
     include: ["src/**/*.test.{ts,tsx}"],
     setupFiles: "./src/test/setup.ts",
     restoreMocks: true,
+    coverage: {
+      provider: "v8",
+      include: ["src/**/*.{ts,tsx}"],
+      exclude: [
+        "src/**/*.test.{ts,tsx}",
+        "src/test/**",
+        "src/types.ts",
+        "src/vite-env.d.ts",
+        "src/shims/**",
+        "src/main.tsx",
+      ],
+      reporter: ["text", "html", "lcov"],
+      reportsDirectory: "./coverage",
+      thresholds: {
+        statements: 90,
+        lines: 90,
+      },
+    },
   },
 });

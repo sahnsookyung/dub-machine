@@ -25,7 +25,7 @@ def test_performance_extracts_relative_contours_pause_and_instruction(audio_fact
             WordTimestamp(text="line", start_ms=1300, end_ms=1850, confidence=1),
         ],
     )
-    profile = analyze_performance(source, transcript)
+    profile = analyze_performance(source, transcript, prefer_neural=False)
 
     assert profile.duration_ms == 2000
     assert len(profile.relative_f0_st) == len(profile.relative_energy_db)
@@ -60,10 +60,12 @@ def test_corrected_cjk_transcripts_use_language_specific_pacing_units(
     korean = analyze_performance(
         source,
         Transcript(text="기다려 주세요", language="ko", corrected_by_user=True),
+        prefer_neural=False,
     )
     japanese = analyze_performance(
         source,
         Transcript(text="待ってください", language="ja", corrected_by_user=True),
+        prefer_neural=False,
     )
 
     assert korean.speech_rate > 0

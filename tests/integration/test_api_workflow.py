@@ -58,6 +58,10 @@ def test_complete_api_workflow(audio_factory, tmp_path: Path) -> None:
             "/api/projects",
             json={"name": "Scene 12", "source_language": "ko", "target_language": "en"},
         ).json()
+        assert client.get("/api/projects").json()[0]["id"] == project["id"]
+        assert client.get(f"/api/projects/{project['id']}").json()["name"] == "Scene 12"
+        assert client.get("/api/capabilities").json()["manifest_schema"] == 2
+        assert client.get("/api/model-packs/licenses").json() == []
         ingest = client.post(
             f"/api/projects/{project['id']}/media",
             json={"source_path": str(source), "dialogue_source": "downmix"},
@@ -65,6 +69,11 @@ def test_complete_api_workflow(audio_factory, tmp_path: Path) -> None:
         assert ingest.status_code == 202
         _wait(client, ingest.json()["id"])
         media = client.get(f"/api/projects/{project['id']}/media").json()[0]
+        assert (
+            client.post("/api/path-authorizations", json={"path": str(source)}).json()["scope"]
+            == "exact_file"
+        )
+        assert client.get(f"/api/media/{media['id']}/audio").status_code == 200
         assert client.get(f"/api/media/{media['id']}/original").status_code == 200
         assert client.get(f"/api/media/{media['id']}/channels/1").status_code == 200
         assert client.get(f"/api/media/{media['id']}/channels/3").status_code == 404
@@ -79,6 +88,7 @@ def test_complete_api_workflow(audio_factory, tmp_path: Path) -> None:
                 "permitted_uses": ["voice_synthesis"],
             },
         ).json()
+        assert client.get("/api/actors").json()[0]["id"] == actor["id"]
         reference_response = client.post(
             f"/api/actors/{actor['id']}/references",
             json={
@@ -90,6 +100,10 @@ def test_complete_api_workflow(audio_factory, tmp_path: Path) -> None:
         )
         assert reference_response.status_code == 201, reference_response.text
         reference = reference_response.json()
+        assert (
+            client.get(f"/api/actors/{actor['id']}/references").json()[0]["id"] == reference["id"]
+        )
+        assert client.get(f"/api/references/{reference['id']}/audio").status_code == 200
 
         segment_response = client.post(
             f"/api/projects/{project['id']}/segments",
@@ -104,6 +118,30 @@ def test_complete_api_workflow(audio_factory, tmp_path: Path) -> None:
         assert segment_response.status_code == 201, segment_response.text
         segment = segment_response.json()
         assert segment["media_id"] == media["id"]
+        assert (
+            client.get(f"/api/projects/{project['id']}/segments").json()[0]["id"] == segment["id"]
+        )
+        glossary = client.post(
+            f"/api/projects/{project['id']}/glossary",
+            json={"source_term": "기다려", "target_term": "wait", "kind": "required"},
+        )
+        assert glossary.status_code == 201
+        assert client.get(f"/api/projects/{project['id']}/glossary").json()[0]["kind"] == "required"
+        memory = client.post(
+            f"/api/projects/{project['id']}/translation-memory",
+            json={
+                "source_text": "기다려",
+                "target_text": "Wait.",
+                "register": "urgent",
+                "approved_by": "reviewer",
+                "source_segment_id": segment["id"],
+            },
+        )
+        assert memory.status_code == 201
+        assert (
+            client.get(f"/api/projects/{project['id']}/translation-memory").json()[0]["register"]
+            == "urgent"
+        )
 
         boundary = client.patch(
             f"/api/segments/{segment['id']}", json={"start_ms": 300, "end_ms": 2300}
@@ -120,6 +158,25 @@ def test_complete_api_workflow(audio_factory, tmp_path: Path) -> None:
         assert scene_result["completed_segments"] == [segment["id"]]
         artifacts = client.get(f"/api/segments/{segment['id']}/artifacts").json()
         assert artifacts["performance"]["duration_ms"] == 2000
+        performance_update = client.patch(
+            f"/api/segments/{segment['id']}/performance",
+            json={
+                "delivery_label": "tense",
+                "intensity": 0.7,
+                "pauses": [{"start_ms": 900, "duration_ms": 120}],
+                "emphasis": [{"word_index": 0, "strength": 0.8, "source_concept": "urgency"}],
+            },
+        )
+        assert performance_update.status_code == 200, performance_update.text
+        segment = performance_update.json()
+        translate_job = client.post(
+            f"/api/segments/{segment['id']}/translate",
+            json={"expected_revision": segment["revision"]},
+        ).json()
+        translated = _wait(client, translate_job["id"])["result"]
+        assert translated["literal_translation"]
+        artifacts = client.get(f"/api/segments/{segment['id']}/artifacts").json()
+        assert artifacts["translation_bundle"]["candidates"]
 
         render_job = client.post(
             f"/api/segments/{segment['id']}/render",
@@ -128,16 +185,30 @@ def test_complete_api_workflow(audio_factory, tmp_path: Path) -> None:
         rendered = _wait(client, render_job["id"])["result"]
         assert rendered["final_duration_ms"] == 2000
         render_id = rendered["id"]
+        renders = client.get(f"/api/segments/{segment['id']}/renders").json()
+        assert renders[0]["id"] == render_id
         assert client.get(f"/api/renders/{render_id}/audio").status_code == 200
         qa = client.get(f"/api/renders/{render_id}/qa")
         assert qa.status_code == 200
         assert "flags" in qa.json()
+        alignment_job = client.post(
+            f"/api/segments/{segment['id']}/align",
+            params={"render_id": render_id},
+        ).json()
+        alignment = _wait(client, alignment_job["id"])["result"]
+        assert alignment["anchors"]
+        artifacts = client.get(f"/api/segments/{segment['id']}/artifacts").json()
+        assert artifacts["alignment"]["anchors"]
+        artifact_id = artifacts["provenance"][0]["id"]
+        inspected = client.get(f"/api/artifacts/{artifact_id}").json()
+        assert inspected["artifact"]["id"] == artifact_id
 
         rating = client.patch(
             f"/api/renders/{render_id}/rating",
             json={"meaning": 5, "performance": 4, "voice_identity": 4, "audio_quality": 5},
         )
         assert rating.status_code == 200
+        assert client.get(f"/api/renders/{render_id}/rating").json()["meaning"] == 5
         assert client.post(f"/api/renders/{render_id}/select").status_code == 200
 
         replacement_ingest = client.post(

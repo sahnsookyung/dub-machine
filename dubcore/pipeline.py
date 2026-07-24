@@ -23,6 +23,7 @@ from dubcore.config import Settings
 from dubcore.models import (
     GenerationRecord,
     LanguageCode,
+    PerformanceProfile,
     RenderAttempt,
     RequestedRenderRoute,
     ResolvedRenderRoute,
@@ -81,6 +82,7 @@ class LineDubbingRequest(BaseModel):
     target_duration_ms: int | None = Field(default=None, gt=0)
     source_text: str = ""
     source_transcript: Transcript | None = None
+    source_performance: PerformanceProfile | None = None
     target_text: str = ""
     translation_set: TranslationSet | None = None
     route: ResolvedRenderRoute = "expressive_vc"
@@ -230,6 +232,14 @@ class DubbingPipeline:
         request: LineDubbingRequest,
         progress: Callable[[str], None] | None = None,
     ) -> tuple[Transcript, TranslationSet]:
+        transcript, translations, _profile = self._prepare_translation(request, progress)
+        return transcript, translations
+
+    def _prepare_translation(
+        self,
+        request: LineDubbingRequest,
+        progress: Callable[[str], None] | None = None,
+    ) -> tuple[Transcript, TranslationSet, PerformanceProfile]:
         notify = progress or (lambda _status: None)
         if request.source_transcript is None:
             notify("RUNNING_ASR")
@@ -241,9 +251,13 @@ class DubbingPipeline:
         if not transcript.text:
             raise ValueError("source transcript is empty; provide corrected source text")
         notify("RUNNING_ANALYSIS")
-        source_profile = analyze_performance(request.source_audio, transcript)
+        source_profile = request.source_performance or analyze_performance(
+            request.source_audio,
+            transcript,
+            prefer_neural=self.dependencies.backend != "demo",
+        )
         if request.translation_set is not None:
-            return transcript, request.translation_set
+            return transcript, request.translation_set, source_profile
         if request.target_text:
             candidate = TranslationCandidate(
                 text=request.target_text,
@@ -252,8 +266,10 @@ class DubbingPipeline:
                 emphasis_words=request.target_emphasis_words,
                 meaning_risk="low",
             )
-            return transcript, TranslationSet(
-                literal_translation=request.target_text, candidates=[candidate]
+            return (
+                transcript,
+                TranslationSet(literal_translation=request.target_text, candidates=[candidate]),
+                source_profile,
             )
         notify("RUNNING_TRANSLATION")
         translations = self.dependencies.translator.translate(
@@ -275,7 +291,7 @@ class DubbingPipeline:
                     ]
                 }
             )
-        return transcript, translations
+        return transcript, translations, source_profile
 
     def render(
         self,
@@ -311,9 +327,7 @@ class DubbingPipeline:
         if final_dir.exists():
             recovery = final_dir.with_name(f".{final_dir.name}.incomplete-{new_id('recovery')}")
             os.replace(final_dir, recovery)
-        transcript, translations = self.prepare_translation(request, notify)
-        notify("RUNNING_ANALYSIS")
-        source_profile = analyze_performance(request.source_audio, transcript)
+        transcript, translations, source_profile = self._prepare_translation(request, notify)
         target_duration = request.target_duration_ms or source_profile.duration_ms
         candidates = rank_candidates(
             filter_duration_outliers(translations.candidates, target_duration), target_duration
@@ -507,7 +521,11 @@ class DubbingPipeline:
                 chosen.text,
                 request.target_language,
             )
-            output_profile = analyze_performance(aligned, round_trip)
+            output_profile = analyze_performance(
+                aligned,
+                round_trip,
+                prefer_neural=self.dependencies.backend != "demo",
+            )
             report = build_qa_report(
                 aligned,
                 chosen.text,

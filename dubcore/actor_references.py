@@ -29,6 +29,7 @@ def create_reference(
     styles: list[str],
     transcript: Transcript,
     clip_id: str | None = None,
+    prefer_neural_analysis: bool = True,
 ) -> ActorReference:
     if not actor.consent.permits("voice_synthesis"):
         raise PermissionError("actor consent does not permit voice_synthesis")
@@ -83,7 +84,11 @@ def create_reference(
     staged_destination = staging / f"{normalized_clip_id}{source_path.suffix.lower()}"
     try:
         shutil.copy2(source_path, staged_destination)
-        performance = analyze_performance(staged_destination, transcript)
+        performance = analyze_performance(
+            staged_destination,
+            transcript,
+            prefer_neural=prefer_neural_analysis,
+        )
         audio, sample_rate = read_audio_mono(staged_destination)
         try:
             import librosa

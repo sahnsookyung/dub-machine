@@ -1,12 +1,13 @@
 #!/bin/sh
 set -eu
 
-repo_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+repo_root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 sidecar="$repo_root/apps/desktop/src-tauri/target/release/bundle/macos/Dub Machine.app/Contents/Resources/dub-api-runtime/dub-api"
 manifest="$repo_root/apps/desktop/src-tauri/target/release/bundle/macos/Dub Machine.app/Contents/Resources/models/manifest.lock.json"
 smoke_root=$(mktemp -d "${TMPDIR:-/tmp}/dub-machine-packaged-smoke.XXXXXXXX")
 api_log="$smoke_root/api.log"
 api_token="packaged-smoke-token"
+readiness_attempts=600
 api_port=$(python3 -c \
   'import socket; sock=socket.socket(); sock.bind(("127.0.0.1", 0)); print(sock.getsockname()[1]); sock.close()')
 api_pid=""
@@ -44,7 +45,7 @@ until curl --silent --fail \
   "http://127.0.0.1:$api_port/api/health" >/dev/null
 do
   attempt=$((attempt + 1))
-  if ! kill -0 "$api_pid" 2>/dev/null || [ "$attempt" -ge 200 ]; then
+  if ! kill -0 "$api_pid" 2>/dev/null || [ "$attempt" -ge "$readiness_attempts" ]; then
     cat "$api_log" >&2
     exit 1
   fi

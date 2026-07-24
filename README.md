@@ -217,9 +217,14 @@ The API refuses to add a reference unless current consent permits `voice_synthes
 uv lock --check
 uv run ruff check .
 uv run ruff format --check .
-uv run pytest
+uv run pytest \
+  --cov=apps \
+  --cov=dubcore \
+  --cov=workers \
+  --cov-report=term-missing \
+  --cov-report=xml:coverage.xml
 cd apps/web
-npm test
+npm run test:coverage
 npm run build
 npm run test:e2e
 npm audit --audit-level=high
@@ -234,6 +239,19 @@ cd ../../../
 ./scripts/build-macos-app.sh
 ./scripts/smoke-packaged-api.sh
 ```
+
+Python line coverage and frontend line/statement coverage are both enforced at
+90% or higher. SonarCloud reads `coverage.xml` and
+`apps/web/coverage/lcov.info` through the separate `SonarCloud` workflow. The
+public project key is `sahnsookyung_dub-machine`; repository administrators can
+rotate its analysis token with:
+
+```bash
+gh secret set SONAR_TOKEN --repo sahnsookyung/dub-machine
+```
+
+The workflow still runs both coverage gates on public pull requests and when
+the secret is absent; only the SonarCloud upload is skipped.
 
 Heavy model tests are marked `model` and are not part of the default offline suite.
 

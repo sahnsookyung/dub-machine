@@ -7,17 +7,24 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: quality-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         with:
           python-version: "3.11"
-      - uses: astral-sh/setup-uv@v6
+      - uses: astral-sh/setup-uv@d31148d669074a8d0a63714ba94f3201e7020bc3
         with:
+          version: "0.11.2"
           enable-cache: true
       - name: Install FFmpeg
         run: sudo apt-get update && sudo apt-get install --yes ffmpeg
@@ -25,9 +32,15 @@ jobs:
         run: uv sync --frozen --extra dev --extra analysis
       - name: Lint and format
         run: uv run ruff check . && uv run ruff format --check .
-      - name: Run Python tests
-        run: uv run pytest
-      - uses: actions/setup-node@v4
+      - name: Run Python tests with enforced coverage
+        run: >-
+          uv run pytest
+          --cov=apps
+          --cov=dubcore
+          --cov=workers
+          --cov-report=term-missing
+          --cov-report=xml:coverage.xml
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e
         with:
           node-version: "22"
           cache: npm
@@ -37,7 +50,7 @@ jobs:
         run: npm ci
       - name: Test, build, and audit editor
         working-directory: apps/web
-        run: npm test && npm run build && npm audit --audit-level=high
+        run: npm run test:coverage && npm run build && npm audit --audit-level=high
       - name: Install Playwright browser
         working-directory: apps/web
         run: npx playwright install --with-deps chromium
@@ -49,14 +62,17 @@ jobs:
     runs-on: macos-14
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         with:
           python-version: "3.11"
-      - uses: astral-sh/setup-uv@v6
+      - uses: astral-sh/setup-uv@d31148d669074a8d0a63714ba94f3201e7020bc3
         with:
+          version: "0.11.2"
           enable-cache: true
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e
         with:
           node-version: "22"
           cache: npm

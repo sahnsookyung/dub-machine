@@ -6,7 +6,10 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 .coverage
+coverage.json
+coverage.xml
 htmlcov/
+.scannerwork/
 dist/
 build/
 .build/
@@ -16,6 +19,7 @@ apps/web/node_modules/
 apps/web/dist/
 apps/web/playwright-report/
 apps/web/test-results/
+apps/web/coverage/
 *.tsbuildinfo
 apps/web/vite.config.js
 apps/web/vite.config.d.ts

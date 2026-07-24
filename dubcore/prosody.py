@@ -41,60 +41,69 @@ def _autocorrelation_f0(frames: np.ndarray, sample_rate: int) -> np.ndarray:
 
 
 def _pitch(
-    audio: np.ndarray, sample_rate: int, frame_length: int, hop_length: int
+    audio: np.ndarray,
+    sample_rate: int,
+    frame_length: int,
+    hop_length: int,
+    *,
+    prefer_neural: bool,
 ) -> tuple[np.ndarray, np.ndarray, str]:
-    try:
-        import torch
-        import torchcrepe
+    if prefer_neural:
+        try:
+            import torch
+            import torchcrepe
 
-        device = "mps" if torch.backends.mps.is_available() else "cpu"
-        waveform = torch.from_numpy(audio).float().unsqueeze(0).to(device)
-        with torch.inference_mode():
-            pitch, periodicity = torchcrepe.predict(
-                waveform,
-                sample_rate,
-                hop_length,
-                65,
-                500,
-                model="full",
-                batch_size=1024,
-                device=device,
-                return_periodicity=True,
-                pad=False,
+            device = "mps" if torch.backends.mps.is_available() else "cpu"
+            waveform = torch.from_numpy(audio).float().unsqueeze(0).to(device)
+            with torch.inference_mode():
+                pitch, periodicity = torchcrepe.predict(
+                    waveform,
+                    sample_rate,
+                    hop_length,
+                    65,
+                    500,
+                    model="full",
+                    batch_size=1024,
+                    device=device,
+                    return_periodicity=True,
+                    pad=False,
+                )
+                periodicity = torchcrepe.filter.median(periodicity, 3)
+            return (
+                pitch.squeeze(0).detach().cpu().numpy().astype(np.float64),
+                periodicity.squeeze(0).detach().cpu().numpy().astype(np.float64),
+                f"torchcrepe-full:{device}",
             )
-            periodicity = torchcrepe.filter.median(periodicity, 3)
-        return (
-            pitch.squeeze(0).detach().cpu().numpy().astype(np.float64),
-            periodicity.squeeze(0).detach().cpu().numpy().astype(np.float64),
-            f"torchcrepe-full:{device}",
-        )
-    except (ImportError, RuntimeError, TypeError, ValueError):
-        pass
-    try:
-        import librosa
+        except (ImportError, RuntimeError, TypeError, ValueError):
+            pass
+        try:
+            import librosa
 
-        f0, _, voiced_probability = librosa.pyin(
-            audio,
-            fmin=65,
-            fmax=500,
-            sr=sample_rate,
-            frame_length=frame_length,
-            hop_length=hop_length,
-            center=False,
-        )
-        return (
-            np.asarray(f0, dtype=np.float64),
-            np.asarray(voiced_probability, dtype=np.float64),
-            "librosa.pyin",
-        )
-    except (ImportError, ValueError):
-        f0 = _autocorrelation_f0(_frames(audio, frame_length, hop_length), sample_rate)
-        return f0, np.where(np.isfinite(f0), 0.5, 0.0), "autocorrelation"
+            f0, _, voiced_probability = librosa.pyin(
+                audio,
+                fmin=65,
+                fmax=500,
+                sr=sample_rate,
+                frame_length=frame_length,
+                hop_length=hop_length,
+                center=False,
+            )
+            return (
+                np.asarray(f0, dtype=np.float64),
+                np.asarray(voiced_probability, dtype=np.float64),
+                "librosa.pyin",
+            )
+        except (ImportError, ValueError):
+            pass
+    f0 = _autocorrelation_f0(_frames(audio, frame_length, hop_length), sample_rate)
+    return f0, np.where(np.isfinite(f0), 0.5, 0.0), "autocorrelation"
 
 
 def _speech_probabilities(
-    audio: np.ndarray, sample_rate: int, frame_count: int
+    audio: np.ndarray, sample_rate: int, frame_count: int, *, prefer_neural: bool
 ) -> tuple[np.ndarray, str]:
+    if not prefer_neural:
+        return np.array([], dtype=np.float64), "energy-fallback"
     try:
         import torch
         from silero_vad import load_silero_vad
@@ -233,7 +242,12 @@ def _speech_units(text: str, language: str, word_count: int) -> tuple[int, str, 
     return word_count, "words_per_second", 1.0
 
 
-def analyze_performance(path: Path, transcript: Transcript) -> PerformanceProfile:
+def analyze_performance(
+    path: Path,
+    transcript: Transcript,
+    *,
+    prefer_neural: bool = True,
+) -> PerformanceProfile:
     audio, sample_rate = read_audio_mono(path, target_sample_rate=16000)
     if not np.any(np.abs(audio) > EPSILON):
         raise ValueError("cannot analyze silent audio")
@@ -244,7 +258,13 @@ def analyze_performance(path: Path, transcript: Transcript) -> PerformanceProfil
     rms = np.sqrt(np.mean(framed * framed, axis=1) + EPSILON)
     energy_db = 20 * np.log10(rms + EPSILON)
     relative_energy = energy_db - np.median(energy_db)
-    f0, periodicity, pitch_extractor = _pitch(audio, sample_rate, frame_length, hop_length)
+    f0, periodicity, pitch_extractor = _pitch(
+        audio,
+        sample_rate,
+        frame_length,
+        hop_length,
+        prefer_neural=prefer_neural,
+    )
     common = min(len(f0), len(periodicity), len(relative_energy))
     f0 = f0[:common]
     periodicity = periodicity[:common]
@@ -253,7 +273,10 @@ def analyze_performance(path: Path, transcript: Transcript) -> PerformanceProfil
     voiced = np.isfinite(f0) & (periodicity >= 0.21)
     f0 = np.where(voiced, f0, np.nan)
     speech_confidence, speech_extractor = _speech_probabilities(
-        audio, sample_rate, len(relative_energy)
+        audio,
+        sample_rate,
+        len(relative_energy),
+        prefer_neural=prefer_neural,
     )
     if not speech_confidence.size:
         threshold = max(-45, float(np.median(energy_db) - 16))

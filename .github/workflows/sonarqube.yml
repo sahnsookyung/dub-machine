@@ -1,0 +1,98 @@
+name: SonarCloud
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: sonar-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  analyze:
+    name: Coverage and SonarCloud analysis
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      pull-requests: read
+    env:
+      SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+    steps:
+      - name: Checkout full history
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@d31148d669074a8d0a63714ba94f3201e7020bc3
+        with:
+          version: "0.11.2"
+          enable-cache: true
+
+      - name: Set up Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: "3.11"
+
+      - name: Set up Node
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+
+      - name: Install FFmpeg
+        run: sudo apt-get update && sudo apt-get install --yes ffmpeg
+
+      - name: Install dependencies
+        run: |
+          uv sync --frozen --extra dev --extra analysis
+          npm --prefix apps/web ci
+
+      - name: Run Python coverage gate
+        run: >-
+          uv run pytest
+          --cov=apps
+          --cov=dubcore
+          --cov=workers
+          --cov-report=term-missing
+          --cov-report=xml:coverage.xml
+
+      - name: Run frontend coverage gate
+        working-directory: apps/web
+        run: npm run test:coverage
+
+      - name: Verify coverage reports
+        run: |
+          test -s coverage.xml
+          test -s apps/web/coverage/lcov.info
+
+      - name: Explain missing SonarCloud credential
+        if: env.SONAR_TOKEN == ''
+        run: |
+          echo "::warning::SONAR_TOKEN is not configured; coverage gates passed but SonarCloud upload was skipped."
+          echo "Configure the repository SONAR_TOKEN secret to activate analysis." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Run SonarCloud quality gate
+        if: env.SONAR_TOKEN != ''
+        uses: SonarSource/sonarqube-scan-action@713881670b6b3676cda39549040e2d88c70d582e
+        env:
+          SONAR_HOST_URL: https://sonarcloud.io
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Upload coverage reports
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: coverage-reports
+          path: |
+            coverage.xml
+            apps/web/coverage/
+          retention-days: 7
