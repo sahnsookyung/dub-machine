@@ -153,12 +153,8 @@ def _forced_alignment(request: WorkerRequest) -> dict[str, Any]:
 
 
 def _extract_json(text: str) -> dict[str, Any]:
-    cleaned = re.sub(
-        r"(?:^```(?:json)?\s*|\s*```$)",
-        "",
-        text.strip(),
-        flags=re.MULTILINE,
-    )
+    cleaned = re.sub(r"^```(?:json)?\s*", "", text.strip(), flags=re.MULTILINE)
+    cleaned = re.sub(r"\s*```$", "", cleaned, flags=re.MULTILINE)
     start = cleaned.find("{")
     end = cleaned.rfind("}")
     if start < 0 or end <= start:
@@ -410,5 +406,6 @@ def main() -> None:
         raise SystemExit(serve_worker(HANDLERS, capabilities=sorted(HANDLERS), unload=_unload))
     if arguments.request is None or arguments.response is None:
         parser.error("--request and --response are required without --serve")
+        return
     request_path, response_path = validated_worker_paths(arguments.request, arguments.response)
     raise SystemExit(execute(request_path, response_path))

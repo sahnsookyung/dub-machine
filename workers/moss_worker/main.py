@@ -133,5 +133,6 @@ def main() -> None:
         raise SystemExit(serve_worker(HANDLERS, capabilities=sorted(HANDLERS), unload=_unload))
     if arguments.request is None or arguments.response is None:
         parser.error("--request and --response are required without --serve")
+        return
     request_path, response_path = validated_worker_paths(arguments.request, arguments.response)
     raise SystemExit(execute(request_path, response_path))
