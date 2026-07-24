@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import argparse
 import gc
 import math
 import sys
@@ -11,8 +10,8 @@ from typing import Any
 import numpy as np
 import soundfile as sf
 
-from dubcore.storage import atomic_write_json, file_sha256, read_json, validated_worker_paths
-from dubcore.worker_protocol import WorkerRequest, WorkerResponse, serve_worker
+from dubcore.storage import atomic_write_json, file_sha256, read_json
+from dubcore.worker_protocol import WorkerRequest, WorkerResponse, run_worker_cli, serve_worker
 
 _MODEL_CACHE: dict[tuple[str, str], Any] = {}
 
@@ -270,18 +269,7 @@ def execute(request_path: Path, response_path: Path) -> int:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--request", type=Path)
-    parser.add_argument("--response", type=Path)
-    parser.add_argument("--serve", action="store_true")
-    arguments = parser.parse_args()
-    if arguments.serve:
-        raise SystemExit(serve_worker(HANDLERS, capabilities=sorted(HANDLERS), unload=_unload))
-    if arguments.request is None or arguments.response is None:
-        parser.error("--request and --response are required without --serve")
-        return
-    request_path, response_path = validated_worker_paths(arguments.request, arguments.response)
-    raise SystemExit(execute(request_path, response_path))
+    run_worker_cli(HANDLERS, execute, serve=serve_worker, unload=_unload)
 
 
 if __name__ == "__main__":

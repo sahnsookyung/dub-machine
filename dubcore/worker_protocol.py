@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import argparse
 import os
 import select
 import subprocess
@@ -14,7 +15,7 @@ from typing import Any, Literal, Protocol, TextIO
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from dubcore.storage import atomic_write_json, read_json
+from dubcore.storage import atomic_write_json, read_json, validated_worker_paths
 
 
 class ModelSpec(BaseModel):
@@ -550,3 +551,25 @@ def serve_worker(
             )
         print(response.model_dump_json(), flush=True)
     return 0
+
+
+def run_worker_cli(
+    handlers: Mapping[str, Callable[[WorkerRequest], dict[str, Any]]],
+    execute: Callable[[Path, Path], int],
+    *,
+    serve: Callable[..., int] = serve_worker,
+    unload: Callable[[], None] | None = None,
+) -> None:
+    """Dispatch a worker's persistent or validated one-shot protocol mode."""
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--request", type=Path)
+    parser.add_argument("--response", type=Path)
+    parser.add_argument("--serve", action="store_true")
+    arguments = parser.parse_args()
+    if arguments.serve:
+        raise SystemExit(serve(handlers, capabilities=sorted(handlers), unload=unload))
+    if arguments.request is None or arguments.response is None:
+        parser.error("--request and --response are required without --serve")
+        return
+    request_path, response_path = validated_worker_paths(arguments.request, arguments.response)
+    raise SystemExit(execute(request_path, response_path))
