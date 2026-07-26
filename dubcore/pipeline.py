@@ -15,6 +15,7 @@ from dubcore.asr import (
     ForcedAligner,
     MlxForcedAligner,
     MlxWhisperRecognizer,
+    Qwen3SpeechRecognizer,
     SpeechRecognizer,
     TranscriptForcedAligner,
 )
@@ -127,10 +128,25 @@ class PipelineDependencies:
                 worker.close()
 
 
+@dataclass(frozen=True)
+class ViableGeneration:
+    score: float
+    candidate_index: int
+    candidate: TranslationCandidate
+    seed: int
+    raw_duration_ms: int
+    aligned_path: Path
+    instruction: str
+
+
 def build_dependencies(
-    settings: Settings, manifest_path: Path | None = None
+    settings: Settings,
+    manifest_path: Path | None = None,
+    *,
+    component_overrides: dict[str, str] | None = None,
 ) -> PipelineDependencies:
     manifest = ModelManifest.load(manifest_path or settings.model_manifest)
+    overrides = component_overrides or {}
     if settings.model_backend == "demo":
         return PipelineDependencies(
             asr=DemoSpeechRecognizer(),
@@ -174,6 +190,24 @@ def build_dependencies(
     qa_asr = MlxWhisperRecognizer(
         mlx_worker, manifest.component("asr.whisper"), offline=settings.offline
     )
+    primary_asr_model = manifest.component(overrides["asr"]) if "asr" in overrides else manifest.asr
+    primary_asr_type = (
+        Qwen3SpeechRecognizer
+        if primary_asr_model.adapter == "mlx_qwen3_asr"
+        else MlxWhisperRecognizer
+    )
+    alignment_model = manifest.component(overrides.get("alignment", "alignment.qwen3"))
+    translation_model = (
+        manifest.component(overrides["translation"])
+        if "translation" in overrides
+        else manifest.translation
+    )
+    if primary_asr_model.adapter not in {"mlx_whisper", "mlx_qwen3_asr"}:
+        raise ValueError(f"unsupported promoted ASR adapter: {primary_asr_model.adapter}")
+    if alignment_model.adapter != "mlx_qwen3_forced_aligner":
+        raise ValueError(f"unsupported promoted alignment adapter: {alignment_model.adapter}")
+    if translation_model.adapter not in {"mlx_lm", "mlx_vlm"}:
+        raise ValueError(f"unsupported promoted translation adapter: {translation_model.adapter}")
     chatterbox_direct = ChatterboxDirectSynthesizer(
         vc_worker, manifest.component("tts.chatterbox_direct"), offline=settings.offline
     )
@@ -187,14 +221,10 @@ def build_dependencies(
         ),
     }
     return PipelineDependencies(
-        asr=MlxWhisperRecognizer(mlx_worker, manifest.asr, offline=settings.offline),
+        asr=primary_asr_type(mlx_worker, primary_asr_model, offline=settings.offline),
         qa_asr=qa_asr,
-        aligner=MlxForcedAligner(
-            mlx_worker, manifest.component("alignment.qwen3"), offline=settings.offline
-        ),
-        translator=QwenTwoPassTranslator(
-            mlx_worker, manifest.translation, offline=settings.offline
-        ),
+        aligner=MlxForcedAligner(mlx_worker, alignment_model, offline=settings.offline),
+        translator=QwenTwoPassTranslator(mlx_worker, translation_model, offline=settings.offline),
         donor_tts=QwenVoiceDesignSynthesizer(
             mlx_worker, manifest.donor_tts, offline=settings.offline
         ),
@@ -293,6 +323,243 @@ class DubbingPipeline:
             )
         return transcript, translations, source_profile
 
+    @staticmethod
+    def _existing_render(
+        request: LineDubbingRequest,
+        final_dir: Path,
+    ) -> RenderAttempt | None:
+        manifest_path = final_dir / "render.json"
+        if not manifest_path.is_file():
+            return None
+        try:
+            existing = RenderAttempt.model_validate_json(manifest_path.read_text())
+        except (OSError, ValueError):
+            return None
+        if (
+            existing.id != request.attempt_id
+            or existing.segment_id != request.segment_id
+            or existing.segment_revision != request.segment_revision
+            or not existing.output_path.is_file()
+            or existing.output_sha256 != file_sha256(existing.output_path)
+        ):
+            return None
+        return existing
+
+    def _synthesize_candidate(
+        self,
+        request: LineDubbingRequest,
+        candidate: TranslationCandidate,
+        source_profile: PerformanceProfile,
+        *,
+        seed: int,
+        target_duration_ms: int,
+        instruction: str,
+        raw_path: Path,
+        donor_path: Path,
+        notify: Callable[[str], None],
+    ) -> None:
+        notify("RUNNING_TTS")
+        if request.route in {
+            "direct",
+            "direct_chatterbox",
+            "direct_moss_local",
+            "direct_moss_8b",
+        }:
+            direct_tts = self.dependencies.direct_synthesizers.get(request.route)
+            if direct_tts is None and request.route == "direct":
+                direct_tts = self.dependencies.direct_tts
+            if direct_tts is None:
+                raise RuntimeError("direct TTS is unavailable in the selected backend")
+            direct_tts.synthesize(
+                candidate.text,
+                request.target_language,
+                request.actor_reference,
+                raw_path,
+                seed=seed,
+                target_duration_ms=target_duration_ms,
+                pauses=source_profile.pauses,
+            )
+            return
+        self.dependencies.donor_tts.synthesize(
+            candidate.text,
+            request.target_language,
+            instruction,
+            donor_path,
+            seed=seed,
+            target_duration_ms=target_duration_ms,
+            profile=source_profile,
+        )
+        notify("RUNNING_VOICE_CONVERSION")
+        self.dependencies.voice_converter.convert(
+            donor_path,
+            request.actor_reference,
+            raw_path,
+            seed=seed,
+        )
+
+    def _evaluate_candidate(
+        self,
+        request: LineDubbingRequest,
+        candidate: TranslationCandidate,
+        candidate_index: int,
+        source_profile: PerformanceProfile,
+        target_duration_ms: int,
+        staging: Path,
+        final_dir: Path,
+        notify: Callable[[str], None],
+    ) -> tuple[ViableGeneration | None, GenerationRecord]:
+        seed = request.seed + candidate_index
+        instruction = build_performance_instruction(
+            source_profile,
+            candidate.text,
+            candidate.emphasis_words,
+        )
+        failures = request.candidate_hard_failures.get(candidate.text, [])
+        if failures:
+            return None, GenerationRecord(
+                candidate_index=candidate_index,
+                candidate=candidate,
+                seed=seed,
+                timing_action="translation_qa_rejected",
+                error="translation QA hard failures: " + ", ".join(failures),
+            )
+        raw_path = staging / f"raw_{candidate_index}.wav"
+        donor_path = staging / f"donor_{candidate_index}.wav"
+        try:
+            self._synthesize_candidate(
+                request,
+                candidate,
+                source_profile,
+                seed=seed,
+                target_duration_ms=target_duration_ms,
+                instruction=instruction,
+                raw_path=raw_path,
+                donor_path=donor_path,
+                notify=notify,
+            )
+            raw_duration = duration_ms(raw_path)
+            timing = decide_timing(raw_duration, target_duration_ms)
+            record = GenerationRecord(
+                candidate_index=candidate_index,
+                candidate=candidate,
+                seed=seed,
+                raw_path=final_dir / raw_path.name,
+                donor_path=final_dir / donor_path.name if donor_path.is_file() else None,
+                raw_duration_ms=raw_duration,
+                timing_action=timing.action.value,
+            )
+            if timing.action in {TimingAction.REGENERATE, TimingAction.REWRITE}:
+                return None, record
+            aligned_path = staging / f"aligned_{candidate_index}.wav"
+            fit_audio_preserving_pauses(
+                raw_path,
+                aligned_path,
+                target_duration_ms,
+                source_profile.pauses,
+                ffmpeg=self.dependencies.ffmpeg,
+            )
+            aligned_duration = duration_ms(aligned_path)
+            score = abs(raw_duration - target_duration_ms) / target_duration_ms
+            score += request.candidate_evaluation_penalties.get(candidate.text, 0.0)
+            viable = ViableGeneration(
+                score=score,
+                candidate_index=candidate_index,
+                candidate=candidate,
+                seed=seed,
+                raw_duration_ms=raw_duration,
+                aligned_path=aligned_path,
+                instruction=instruction,
+            )
+            return viable, record.model_copy(
+                update={
+                    "aligned_path": final_dir / aligned_path.name,
+                    "aligned_duration_ms": aligned_duration,
+                }
+            )
+        except Exception as exc:
+            return None, GenerationRecord(
+                candidate_index=candidate_index,
+                candidate=candidate,
+                seed=seed,
+                raw_path=final_dir / raw_path.name if raw_path.is_file() else None,
+                donor_path=final_dir / donor_path.name if donor_path.is_file() else None,
+                raw_duration_ms=duration_ms(raw_path) if raw_path.is_file() else None,
+                error=f"{type(exc).__name__}: {exc}",
+            )
+
+    def _generate_candidates(
+        self,
+        request: LineDubbingRequest,
+        candidates: list[TranslationCandidate],
+        source_profile: PerformanceProfile,
+        target_duration_ms: int,
+        staging: Path,
+        final_dir: Path,
+        notify: Callable[[str], None],
+    ) -> tuple[list[ViableGeneration], list[GenerationRecord]]:
+        viable = []
+        records = []
+        for candidate_index, candidate in enumerate(candidates):
+            generation, record = self._evaluate_candidate(
+                request,
+                candidate,
+                candidate_index,
+                source_profile,
+                target_duration_ms,
+                staging,
+                final_dir,
+                notify,
+            )
+            records.append(record)
+            if generation is not None:
+                viable.append(generation)
+        return viable, records
+
+    @staticmethod
+    def _require_viable_generation(
+        request: LineDubbingRequest,
+        viable: list[ViableGeneration],
+        records: list[GenerationRecord],
+    ) -> ViableGeneration:
+        if viable:
+            return min(viable, key=lambda item: item.score)
+        failure_path = request.output_directory / (f"{request.attempt_id}.failed-generations.json")
+        atomic_write_json(
+            failure_path,
+            {
+                "attempt_id": request.attempt_id,
+                "segment_id": request.segment_id,
+                "segment_revision": request.segment_revision,
+                "generations": [record.model_dump(mode="json") for record in records],
+            },
+        )
+        details = "; ".join(
+            record.error or record.timing_action or "rejected" for record in records
+        )
+        raise ValueError(
+            "no synthesis candidate passed generation and the ±8% timing "
+            f"policy; inspect {failure_path.name}: {details[:500]}"
+        )
+
+    def _model_receipt(self, request: LineDubbingRequest) -> dict[str, dict[str, object]]:
+        if self.dependencies.backend != "local":
+            return {}
+        models = {"asr": self.dependencies.asr.model.model_dump(mode="json")}
+        if not request.target_text and request.translation_set is None:
+            models["translation"] = self.dependencies.translator.model.model_dump(mode="json")
+        if request.route in {"two_stage", "expressive_vc"}:
+            models["donor_tts"] = self.dependencies.manifest.donor_tts.model_dump(mode="json")
+            models["voice_conversion"] = self.dependencies.manifest.voice_conversion.model_dump(
+                mode="json"
+            )
+            return models
+        route_profile = self.dependencies.manifest.routes.get(request.route)
+        direct_component = route_profile.components.get("direct_tts") if route_profile else None
+        models["direct_tts"] = self.dependencies.manifest.component(
+            direct_component or "tts.chatterbox_direct"
+        ).model_dump(mode="json")
+        return models
+
     def render(
         self,
         request: LineDubbingRequest,
@@ -310,20 +577,9 @@ class DubbingPipeline:
             raise ValueError("the source actor clip cannot be used as the target actor reference")
         request.output_directory.mkdir(parents=True, exist_ok=True)
         final_dir = request.output_directory / request.attempt_id
-        existing_manifest = final_dir / "render.json"
-        if existing_manifest.is_file():
-            try:
-                existing = RenderAttempt.model_validate_json(existing_manifest.read_text())
-                if (
-                    existing.id == request.attempt_id
-                    and existing.segment_id == request.segment_id
-                    and existing.segment_revision == request.segment_revision
-                    and existing.output_path.is_file()
-                    and existing.output_sha256 == file_sha256(existing.output_path)
-                ):
-                    return existing
-            except (OSError, ValueError):
-                pass
+        existing = self._existing_render(request, final_dir)
+        if existing is not None:
+            return existing
         if final_dir.exists():
             recovery = final_dir.with_name(f".{final_dir.name}.incomplete-{new_id('recovery')}")
             os.replace(final_dir, recovery)
@@ -334,176 +590,23 @@ class DubbingPipeline:
         )
         attempt_id = request.attempt_id
         staging = Path(tempfile.mkdtemp(prefix=f".{attempt_id}-", dir=request.output_directory))
-        viable: list[
-            tuple[
-                float,
-                int,
-                TranslationCandidate,
-                int,
-                int,
-                Path,
-                str,
-            ]
-        ] = []
-        generation_records: list[GenerationRecord] = []
         try:
-            for candidate_index, candidate in enumerate(candidates):
-                raw_path = staging / f"raw_{candidate_index}.wav"
-                donor = staging / f"donor_{candidate_index}.wav"
-                candidate_seed = request.seed + candidate_index
-                instruction = build_performance_instruction(
-                    source_profile,
-                    candidate.text,
-                    candidate.emphasis_words,
-                )
-                candidate_failures = request.candidate_hard_failures.get(candidate.text, [])
-                if candidate_failures:
-                    generation_records.append(
-                        GenerationRecord(
-                            candidate_index=candidate_index,
-                            candidate=candidate,
-                            seed=candidate_seed,
-                            timing_action="translation_qa_rejected",
-                            error="translation QA hard failures: " + ", ".join(candidate_failures),
-                        )
-                    )
-                    continue
-                try:
-                    if request.route in {
-                        "direct",
-                        "direct_chatterbox",
-                        "direct_moss_local",
-                        "direct_moss_8b",
-                    }:
-                        notify("RUNNING_TTS")
-                        direct_tts = self.dependencies.direct_synthesizers.get(request.route)
-                        if direct_tts is None and request.route == "direct":
-                            direct_tts = self.dependencies.direct_tts
-                        if direct_tts is None:
-                            raise RuntimeError("direct TTS is unavailable in the selected backend")
-                        direct_tts.synthesize(
-                            candidate.text,
-                            request.target_language,
-                            request.actor_reference,
-                            raw_path,
-                            seed=candidate_seed,
-                            target_duration_ms=target_duration,
-                            pauses=source_profile.pauses,
-                        )
-                    else:
-                        notify("RUNNING_TTS")
-                        self.dependencies.donor_tts.synthesize(
-                            candidate.text,
-                            request.target_language,
-                            instruction,
-                            donor,
-                            seed=candidate_seed,
-                            target_duration_ms=target_duration,
-                            profile=source_profile,
-                        )
-                        notify("RUNNING_VOICE_CONVERSION")
-                        self.dependencies.voice_converter.convert(
-                            donor,
-                            request.actor_reference,
-                            raw_path,
-                            seed=candidate_seed,
-                        )
-                    raw_duration = duration_ms(raw_path)
-                    timing = decide_timing(raw_duration, target_duration)
-                    if timing.action in {TimingAction.REGENERATE, TimingAction.REWRITE}:
-                        generation_records.append(
-                            GenerationRecord(
-                                candidate_index=candidate_index,
-                                candidate=candidate,
-                                seed=candidate_seed,
-                                raw_path=final_dir / raw_path.name,
-                                donor_path=final_dir / donor.name if donor.is_file() else None,
-                                raw_duration_ms=raw_duration,
-                                timing_action=timing.action.value,
-                            )
-                        )
-                        continue
-                    candidate_aligned = staging / f"aligned_{candidate_index}.wav"
-                    fit_audio_preserving_pauses(
-                        raw_path,
-                        candidate_aligned,
-                        target_duration,
-                        source_profile.pauses,
-                        ffmpeg=self.dependencies.ffmpeg,
-                    )
-                    aligned_duration = duration_ms(candidate_aligned)
-                    score = abs(
-                        raw_duration - target_duration
-                    ) / target_duration + request.candidate_evaluation_penalties.get(
-                        candidate.text, 0.0
-                    )
-                    viable.append(
-                        (
-                            score,
-                            candidate_index,
-                            candidate,
-                            candidate_seed,
-                            raw_duration,
-                            candidate_aligned,
-                            instruction,
-                        )
-                    )
-                    generation_records.append(
-                        GenerationRecord(
-                            candidate_index=candidate_index,
-                            candidate=candidate,
-                            seed=candidate_seed,
-                            raw_path=final_dir / raw_path.name,
-                            donor_path=final_dir / donor.name if donor.is_file() else None,
-                            aligned_path=final_dir / candidate_aligned.name,
-                            raw_duration_ms=raw_duration,
-                            aligned_duration_ms=aligned_duration,
-                            timing_action=timing.action.value,
-                        )
-                    )
-                except Exception as exc:
-                    generation_records.append(
-                        GenerationRecord(
-                            candidate_index=candidate_index,
-                            candidate=candidate,
-                            seed=candidate_seed,
-                            raw_path=final_dir / raw_path.name if raw_path.is_file() else None,
-                            donor_path=final_dir / donor.name if donor.is_file() else None,
-                            raw_duration_ms=duration_ms(raw_path) if raw_path.is_file() else None,
-                            error=f"{type(exc).__name__}: {exc}",
-                        )
-                    )
-                    continue
-            if not viable:
-                failure_path = request.output_directory / f"{attempt_id}.failed-generations.json"
-                atomic_write_json(
-                    failure_path,
-                    {
-                        "attempt_id": attempt_id,
-                        "segment_id": request.segment_id,
-                        "segment_revision": request.segment_revision,
-                        "generations": [
-                            record.model_dump(mode="json") for record in generation_records
-                        ],
-                    },
-                )
-                details = "; ".join(
-                    record.error or record.timing_action or "rejected"
-                    for record in generation_records
-                )
-                raise ValueError(
-                    "no synthesis candidate passed generation and the ±8% timing "
-                    f"policy; inspect {failure_path.name}: {details[:500]}"
-                )
-            (
-                _score,
-                chosen_index,
-                chosen,
-                chosen_seed,
-                raw_duration,
-                chosen_aligned,
-                chosen_instruction,
-            ) = min(viable, key=lambda item: item[0])
+            viable, generation_records = self._generate_candidates(
+                request,
+                candidates,
+                source_profile,
+                target_duration,
+                staging,
+                final_dir,
+                notify,
+            )
+            selected = self._require_viable_generation(
+                request,
+                viable,
+                generation_records,
+            )
+            chosen_index = selected.candidate_index
+            chosen = selected.candidate
             generation_records = [
                 record.model_copy(update={"accepted": record.candidate_index == chosen_index})
                 for record in generation_records
@@ -511,7 +614,7 @@ class DubbingPipeline:
 
             notify("RUNNING_QA")
             aligned = staging / "final.wav"
-            shutil.copy2(chosen_aligned, aligned)
+            shutil.copy2(selected.aligned_path, aligned)
             final_duration = duration_ms(aligned)
             round_trip = self.dependencies.qa_asr.transcribe(
                 aligned, request.target_language, hint=chosen.text
@@ -554,28 +657,7 @@ class DubbingPipeline:
             )
             atomic_write_json(staging / "performance.json", source_profile.model_dump(mode="json"))
             atomic_write_json(staging / "translations.json", translations.model_dump(mode="json"))
-            models: dict[str, dict[str, object]] = {}
-            if self.dependencies.backend == "local":
-                models["asr"] = self.dependencies.manifest.asr.model_dump(mode="json")
-                if not request.target_text and request.translation_set is None:
-                    models["translation"] = self.dependencies.manifest.translation.model_dump(
-                        mode="json"
-                    )
-                if request.route in {"two_stage", "expressive_vc"}:
-                    models["donor_tts"] = self.dependencies.manifest.donor_tts.model_dump(
-                        mode="json"
-                    )
-                    models["voice_conversion"] = (
-                        self.dependencies.manifest.voice_conversion.model_dump(mode="json")
-                    )
-                else:
-                    route_profile = self.dependencies.manifest.routes.get(request.route)
-                    direct_component = (
-                        route_profile.components.get("direct_tts") if route_profile else None
-                    )
-                    models["direct_tts"] = self.dependencies.manifest.component(
-                        direct_component or "tts.chatterbox_direct"
-                    ).model_dump(mode="json")
+            models = self._model_receipt(request)
             resolved_route: ResolvedRenderRoute = (
                 "demo" if self.dependencies.backend == "demo" else request.route
             )
@@ -587,12 +669,12 @@ class DubbingPipeline:
                 requested_route=request.requested_route,
                 resolved_route=resolved_route,
                 models=models,
-                seed=chosen_seed,
+                seed=selected.seed,
                 translation_candidate=chosen,
-                performance_instruction=chosen_instruction,
+                performance_instruction=selected.instruction,
                 actor_reference_id=request.actor_reference_id,
                 actor_reference_path=request.actor_reference,
-                raw_duration_ms=raw_duration,
+                raw_duration_ms=selected.raw_duration_ms,
                 final_duration_ms=final_duration,
                 round_trip_asr=round_trip,
                 qa_report_path=final_dir / "qa.json",

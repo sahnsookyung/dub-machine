@@ -158,10 +158,13 @@ uv run dub-benchmark corpus.json \
   --tier smoke
 ```
 
-The promotion endpoint evaluates held-out observations per language/style cell.
-It requires a pairwise-preference 95% lower bound above 50%, primary-dimension
-improvement, safety/meaning/identity non-inferiority, no OOM, and successful
-cancellation/recovery. Missing or failed cells retain the incumbent.
+The promotion endpoint evaluates held-out observations per subject and
+language/style cell. Subjects are synthesis routes, ASR, alignment, and
+translation. Every cell independently requires at least 120 lines and three
+ratings per line, a pairwise-preference 95% lower bound above 50%,
+primary-dimension improvement, safety/meaning/identity non-inferiority, no OOM,
+and successful cancellation/recovery. Missing or failed cells retain the
+incumbent without blocking a different passing cell.
 
 This repository has not run that real-actor perceptual gate because it does not
 ship rights-controlled source or voice material. Demo-mode success is an
@@ -238,8 +241,8 @@ cd ../../../
 ./scripts/smoke-packaged-api.sh
 ```
 
-Python line coverage and frontend line/statement coverage are both enforced at
-90% or higher. SonarCloud reads `coverage.xml` and
+Python line/branch aggregate coverage and frontend statement, line, function,
+and branch aggregate coverage are enforced at 90% or higher. SonarCloud reads `coverage.xml` and
 `apps/web/coverage/lcov.info` through the separate `SonarCloud` workflow. The
 public project key is `sahnsookyung_dub-machine`; repository administrators can
 rotate its analysis token with:

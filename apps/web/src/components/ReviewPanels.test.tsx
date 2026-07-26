@@ -131,6 +131,54 @@ describe("render review panels", () => {
     await waitFor(() => expect(onNotice).toHaveBeenCalledWith("select failed"));
   });
 
+  it("shows a clean legacy QA pass and clears an optional rating", async () => {
+    vi.mocked(api.get)
+      .mockResolvedValueOnce({ audio_quality: 3 })
+      .mockResolvedValueOnce({
+        ...qa,
+        passed: true,
+        duration: { duration_error_ms: -15 },
+        flags: [],
+        hard_failures: [],
+        advisories: [],
+      });
+    const legacy = {
+      ...attempt("render_legacy"),
+      requested_route: null,
+      resolved_route: null,
+      consent_grant_id: null,
+      watermark_present: false,
+      timing_intervention: null,
+      artifact_ids: [],
+      stage_run_ids: [],
+    } as RenderAttempt;
+    render(
+      <RenderCard
+        render={legacy}
+        selected={false}
+        stale
+        onReload={vi.fn()}
+        onNotice={vi.fn()}
+      />,
+    );
+
+    await screen.findByText("QA PASS");
+    expect(screen.getByText(/consent legacy/)).toBeInTheDocument();
+    expect(screen.getByText(/-15 ms/)).toBeInTheDocument();
+    expect(screen.queryByText(/HARD ·/)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "HISTORY" })).toBeDisabled();
+    fireEvent.change(screen.getByLabelText("audio rating"), {
+      target: { value: "" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "RATE" }));
+    await waitFor(() =>
+      expect(api.patch).toHaveBeenCalledWith(
+        "/renders/render_legacy/rating",
+        expect.objectContaining({ audio_quality: null }),
+      ),
+    );
+  });
+
   it("records randomized blind ratings and handles a failed save", async () => {
     const onNotice = vi.fn();
     const { rerender } = render(
@@ -164,6 +212,27 @@ describe("render review panels", () => {
     fireEvent.click(screen.getByRole("button", { name: "SAVE BLIND REVIEW" }));
     await waitFor(() => expect(onNotice).toHaveBeenCalledWith("blind failed"));
   });
+
+  it("saves an unrated blind comparison without a preference", async () => {
+    const onNotice = vi.fn();
+    render(
+      <BlindABComparison
+        renders={[attempt("render_a"), attempt("render_b")]}
+        onNotice={onNotice}
+      />,
+    );
+    fireEvent.change(screen.getByLabelText("A meaning rating"), {
+      target: { value: "" },
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "SAVE BLIND REVIEW" }));
+
+    await waitFor(() =>
+      expect(onNotice).toHaveBeenCalledWith(
+        "Blind A/B ratings saved · preference not set",
+      ),
+    );
+  });
 });
 
 describe("SystemPanel", () => {
@@ -174,7 +243,7 @@ describe("SystemPanel", () => {
     routes: {
       expressive_vc: {
         available: true,
-        estimated_peak_memory_gb: 12,
+        estimated_peak_memory_gb: undefined,
         experimental: false,
         resource_admitted: true,
       },
@@ -197,7 +266,18 @@ describe("SystemPanel", () => {
         terms_url: "https://example.test/terms",
         terms_digest: "digest",
       },
+      "asr.ready": {
+        repository: "example/asr",
+        revision: "1234567890abcdef",
+        license: "Apache-2.0",
+        runtime: "mlx",
+        available: true,
+        requires_acceptance: false,
+        license_accepted: true,
+      },
     },
+    promotions: [],
+    component_promotions: [],
   } as unknown as CapabilityReport;
 
   it("shows capabilities and records model terms acceptance", async () => {
@@ -209,6 +289,8 @@ describe("SystemPanel", () => {
     );
     fireEvent.click(screen.getByRole("button", { name: "MODELS & JOB" }));
     await screen.findByText(/OFFLINE · limit 48 GB/);
+    expect(screen.getByText(/expressive_vc · \? GB/)).toBeInTheDocument();
+    expect(screen.getByText(/Apache-2.0 · mlx · READY/)).toBeInTheDocument();
     expect(screen.getByText(/OVER LIMIT/)).toBeInTheDocument();
     fireEvent.change(screen.getByLabelText("License acceptance name"), {
       target: { value: "Reviewer" },
@@ -230,5 +312,50 @@ describe("SystemPanel", () => {
     fireEvent.click(screen.getByRole("button", { name: "MODELS & JOB" }));
     await waitFor(() => expect(api.get).toHaveBeenCalled());
     expect(screen.getByText(/ONLINE · limit — GB/)).toBeInTheDocument();
+  });
+
+  it("previews and explicitly removes abandoned temporary storage", async () => {
+    vi.mocked(api.get).mockResolvedValue(report);
+    vi.mocked(api.post)
+      .mockResolvedValueOnce({
+        candidate_count: 2,
+        candidate_bytes: 2048,
+        removed: [],
+      })
+      .mockResolvedValueOnce({
+        candidate_count: 2,
+        candidate_bytes: 2048,
+        removed: ["one", "two"],
+      });
+    render(<SystemPanel job={null} />);
+    fireEvent.click(screen.getByRole("button", { name: "MODELS & JOB" }));
+    await screen.findByText(/0 route promotions/);
+    fireEvent.click(screen.getByText("Temporary storage maintenance"));
+    fireEvent.click(screen.getByRole("button", { name: "SCAN TEMP STORAGE" }));
+    await screen.findByText(/2 candidates · 2048 bytes/);
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "REMOVE 2 ABANDONED TEMP ITEMS",
+      }),
+    );
+    await screen.findByText("2 temporary items removed.");
+    expect(api.post).toHaveBeenLastCalledWith("/maintenance/storage-cleanup", {
+      dry_run: false,
+      older_than_hours: 24,
+    });
+  });
+
+  it("reports a failed temporary storage scan", async () => {
+    vi.mocked(api.get).mockResolvedValue(report);
+    vi.mocked(api.post).mockRejectedValue(new Error("cleanup failed"));
+    render(<SystemPanel job={null} />);
+    fireEvent.click(screen.getByRole("button", { name: "MODELS & JOB" }));
+    await screen.findByText(/0 route promotions/);
+    fireEvent.click(screen.getByText("Temporary storage maintenance"));
+
+    fireEvent.click(screen.getByRole("button", { name: "SCAN TEMP STORAGE" }));
+
+    await screen.findByRole("alert");
+    expect(screen.getByRole("alert")).toHaveTextContent("cleanup failed");
   });
 });

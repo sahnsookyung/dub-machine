@@ -526,6 +526,7 @@ class StageRun(FrozenModel):
     model_revision: str | None = None
     input_artifact_ids: list[str] = Field(default_factory=list)
     output_artifact_ids: list[str] = Field(default_factory=list)
+    metrics: dict[str, int | float | str | bool | None] = Field(default_factory=dict)
     error: str | None = None
     started_at: datetime = Field(default_factory=utc_now)
     finished_at: datetime | None = None
@@ -548,6 +549,22 @@ class RoutePromotion(FrozenModel):
     route: ResolvedRenderRoute
     manifest_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
     benchmark_id: str
+    active: bool = True
+    created_at: datetime = Field(default_factory=utc_now)
+
+
+PromotionCapability = Literal["asr", "alignment", "translation"]
+
+
+class ComponentPromotion(FrozenModel):
+    id: str = Field(default_factory=lambda: new_id("component-promotion"))
+    source_language: LanguageCode
+    target_language: LanguageCode
+    delivery_label: DeliveryLabel | Literal["*"] = "*"
+    capability: PromotionCapability
+    component_id: str = Field(min_length=1, max_length=200)
+    manifest_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+    benchmark_id: str = Field(min_length=1, max_length=100)
     active: bool = True
     created_at: datetime = Field(default_factory=utc_now)
 

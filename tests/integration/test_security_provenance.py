@@ -173,9 +173,13 @@ async def test_artifact_dag_stage_runs_and_consent_are_immutable(tmp_path: Path)
         StageRun(stage="render", request_hash=canonical_json_hash({"seed": 1}))
     )
     finished = await store.finish_stage_run(
-        run.id, StageRunStatus.COMPLETE, output_artifact_ids=[output.id]
+        run.id,
+        StageRunStatus.COMPLETE,
+        output_artifact_ids=[output.id],
+        metrics={"duration_ms": 42},
     )
     assert finished.status == StageRunStatus.COMPLETE
+    assert finished.metrics == {"duration_ms": 42}
 
     async with aiosqlite.connect(store.database_path) as connection:
         with pytest.raises(aiosqlite.IntegrityError, match="immutable"):

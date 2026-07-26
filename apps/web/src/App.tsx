@@ -32,7 +32,15 @@ const emptyArtifacts: Artifacts = {
 };
 const terminalStatuses = new Set(["COMPLETE", "FAILED", "CANCELLED"]);
 
-export default function App() {
+type AppProps = {
+  jobPollInitialDelayMs?: number;
+  jobPollIntervalMs?: number;
+};
+
+export default function App({
+  jobPollInitialDelayMs = 250,
+  jobPollIntervalMs = 700,
+}: AppProps = {}) {
   const [projects, setProjects] = useState<Project[]>([]);
   const [projectId, setProjectId] = useState<string | null>(null);
   const [media, setMedia] = useState<MediaAsset[]>([]);
@@ -153,14 +161,23 @@ export default function App() {
       } catch (error) {
         if (!cancelled) setNotice((error as Error).message);
       }
-      if (!cancelled) timer = window.setTimeout(poll, 700);
+      if (!cancelled) timer = window.setTimeout(poll, jobPollIntervalMs);
     };
-    timer = window.setTimeout(poll, 250);
+    timer = window.setTimeout(poll, jobPollInitialDelayMs);
     return () => {
       cancelled = true;
       if (timer !== undefined) window.clearTimeout(timer);
     };
-  }, [job?.id, job?.status, loadProject, loadSegment, projectId, segmentId]);
+  }, [
+    job?.id,
+    job?.status,
+    jobPollInitialDelayMs,
+    jobPollIntervalMs,
+    loadProject,
+    loadSegment,
+    projectId,
+    segmentId,
+  ]);
 
   const launch = async (path: string, payload: unknown = {}) => {
     setBusy(true);

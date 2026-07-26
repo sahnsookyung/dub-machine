@@ -90,6 +90,34 @@ def test_build_local_dependencies_for_persistent_and_disposable_workers(
     assert len(disposable.workers) == 4
     assert any(module == "workers.mlx_worker" for _, module in created)
 
+    promoted = build_dependencies(
+        _settings(tmp_path, backend="local", persistent=False),
+        component_overrides={
+            "asr": "asr.qwen3",
+            "translation": "translation.qwen3_5_9b",
+        },
+    )
+    assert promoted.asr.model.repository.endswith("Qwen3-ASR-1.7B-8bit")
+    assert promoted.translator.model.repository.endswith("Qwen3.5-9B-4bit")
+
+    source = tmp_path / "source.wav"
+    actor = tmp_path / "actor.wav"
+    expressive_receipt = DubbingPipeline(persistent)._model_receipt(
+        _request(tmp_path, source, actor, route="expressive_vc")
+    )
+    assert set(expressive_receipt) == {"asr", "donor_tts", "voice_conversion"}
+    direct_receipt = DubbingPipeline(promoted)._model_receipt(
+        _request(
+            tmp_path,
+            source,
+            actor,
+            route="direct_moss_local",
+            target_text="",
+        )
+    )
+    assert set(direct_receipt) == {"asr", "translation", "direct_tts"}
+    assert direct_receipt["translation"]["repository"].endswith("Qwen3.5-9B-4bit")
+
 
 def test_pipeline_dependency_close_and_cancel_deduplicate_workers(tmp_path: Path) -> None:
     calls: list[str] = []

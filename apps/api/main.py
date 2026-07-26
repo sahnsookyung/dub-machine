@@ -38,6 +38,7 @@ def create_app(settings: Settings | None = None, *, start_worker: bool = True) -
             lease_seconds=runtime.job_lease_seconds,
             max_attempts=runtime.max_job_attempts,
         )
+        service.set_job_notifier(worker.wake if start_worker else None)
         task = (
             asyncio.create_task(worker.run(), name="dub-machine-worker") if start_worker else None
         )

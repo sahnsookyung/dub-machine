@@ -110,6 +110,69 @@ def extract_audio(
     _run(command, timeout)
 
 
+def _extract_ingest_derivatives(
+    source: Path,
+    master: Path,
+    channel_outputs: list[Path],
+    *,
+    stream_index: int,
+    channels: int,
+    analysis: Path | None,
+    analysis_channel_name: str | None,
+    ffmpeg: str,
+    timeout: int = 300,
+) -> None:
+    destinations = [master, *channel_outputs]
+    if analysis is not None:
+        destinations.append(analysis)
+    for destination in destinations:
+        destination.parent.mkdir(parents=True, exist_ok=True)
+    command = [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", str(source)]
+
+    def add_output(
+        destination: Path,
+        *,
+        sample_rate: int,
+        output_channels: int,
+        audio_filter: str | None = None,
+    ) -> None:
+        command.extend(["-map", f"0:{stream_index}"])
+        if audio_filter is not None:
+            command.extend(["-af", audio_filter])
+        command.extend(
+            [
+                "-ar",
+                str(sample_rate),
+                "-ac",
+                str(output_channels),
+                "-c:a",
+                "pcm_f32le",
+                str(destination),
+            ]
+        )
+
+    add_output(master, sample_rate=48000, output_channels=channels)
+    for index, destination in enumerate(channel_outputs):
+        add_output(
+            destination,
+            sample_rate=48000,
+            output_channels=1,
+            audio_filter=f"pan=mono|c0=c{index}",
+        )
+    if analysis is not None:
+        add_output(
+            analysis,
+            sample_rate=16000,
+            output_channels=1,
+            audio_filter=(
+                f"pan=mono|c0={analysis_channel_name}"
+                if analysis_channel_name is not None
+                else None
+            ),
+        )
+    _run(command, timeout)
+
+
 def ingest_media(
     source: Path,
     project_dir: Path,
@@ -143,29 +206,12 @@ def ingest_media(
         shutil.copy2(source, staged_original)
         staged_master = staging / "master_48k_f32.wav"
         staged_analysis = staging / "analysis_16k_mono.wav"
-        extract_audio(
-            staged_original,
-            staged_master,
-            sample_rate=48000,
-            channels=probe.channels,
-            ffmpeg=ffmpeg,
-            stream_index=probe.audio_stream_index,
-        )
 
-        staged_channels: list[Path] = []
-        if probe.channels > 1:
-            for channel in range(probe.channels):
-                output = staging / f"channel_{channel + 1:02d}.wav"
-                extract_audio(
-                    staged_original,
-                    output,
-                    sample_rate=48000,
-                    channels=1,
-                    ffmpeg=ffmpeg,
-                    stream_index=probe.audio_stream_index,
-                    channel_index=channel,
-                )
-                staged_channels.append(output)
+        staged_channels = (
+            [staging / f"channel_{channel + 1:02d}.wav" for channel in range(probe.channels)]
+            if probe.channels > 1
+            else []
+        )
 
         staged_dialogue_source: Path | None = None
         if dialogue_source in {"stem", "manual"}:
@@ -203,16 +249,27 @@ def ingest_media(
             dialogue_input = staged_original
             dialogue_stream_index = probe.audio_stream_index
             dialogue_channel = None
-        extract_audio(
-            dialogue_input,
-            staged_analysis,
-            sample_rate=16000,
-            channels=1,
+        combined_analysis = dialogue_input == staged_original
+        _extract_ingest_derivatives(
+            staged_original,
+            staged_master,
+            staged_channels,
+            stream_index=probe.audio_stream_index,
+            channels=probe.channels,
+            analysis=staged_analysis if combined_analysis else None,
+            analysis_channel_name="FC" if dialogue_source == "center" else None,
             ffmpeg=ffmpeg,
-            stream_index=dialogue_stream_index,
-            channel_index=dialogue_channel,
-            channel_name="FC" if dialogue_source == "center" else None,
         )
+        if not combined_analysis:
+            extract_audio(
+                dialogue_input,
+                staged_analysis,
+                sample_rate=16000,
+                channels=1,
+                ffmpeg=ffmpeg,
+                stream_index=dialogue_stream_index,
+                channel_index=dialogue_channel,
+            )
         media = MediaAsset(
             id=media_id,
             project_id=project_id,

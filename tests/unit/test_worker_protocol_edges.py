@@ -157,7 +157,7 @@ def test_serve_worker_malformed_cancel_error_and_eof(monkeypatch, capsys) -> Non
             capabilities=["error"],
             unload=lambda: unloads.append(True),
         )
-        == 0
+        is None
     )
     responses = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     assert responses[0]["request_id"] == "invalid"

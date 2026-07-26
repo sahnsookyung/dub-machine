@@ -4,8 +4,16 @@ from datetime import UTC, datetime
 
 import pytest
 
+import dubcore.actor_references as references_module
 from dubcore.actor_references import create_reference, select_reference
-from dubcore.models import Actor, ActorConsent, PerformanceProfile, Transcript, WordTimestamp
+from dubcore.models import (
+    Actor,
+    ActorConsent,
+    AudioQuality,
+    PerformanceProfile,
+    Transcript,
+    WordTimestamp,
+)
 
 
 def _actor(granted: bool = True) -> Actor:
@@ -57,6 +65,8 @@ def test_reference_creation_and_selection(audio_factory, tmp_path) -> None:
         delivery_label="neutral",
     )
     assert select_reference([reference], "en", target).id == reference.id
+    unmatched_style = reference.model_copy(update={"style": ["urgent"]})
+    assert select_reference([unmatched_style], "en", target).id == unmatched_style.id
 
     second = create_reference(
         actor,
@@ -118,3 +128,54 @@ def test_reference_validation_and_selection_errors(audio_factory, tmp_path) -> N
     )
     with pytest.raises(LookupError, match="target language"):
         select_reference([], "en", target)
+
+
+def test_reference_rejects_blocking_quality_and_cleans_failed_staging(
+    audio_factory,
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    actor = _actor()
+    source = audio_factory("actor.wav", duration_seconds=6, pause=None)
+    actor_dir = tmp_path / "actor"
+    transcript = Transcript(text="reference voice", language="en")
+    bad_quality = AudioQuality(
+        duration_ms=6000,
+        peak_dbfs=0,
+        rms_dbfs=-10,
+        dc_offset=0,
+        clipped_sample_ratio=0.1,
+        silence_ratio=0,
+        snr_estimate_db=20,
+        issues=["clipping"],
+    )
+    monkeypatch.setattr(references_module, "analyze_audio_quality", lambda _path: bad_quality)
+    with pytest.raises(ValueError, match="quality checks"):
+        create_reference(
+            actor,
+            source,
+            actor_dir,
+            language="en",
+            styles=[],
+            transcript=transcript,
+            prefer_neural_analysis=False,
+        )
+
+    clean_quality = bad_quality.model_copy(update={"clipped_sample_ratio": 0, "issues": []})
+    monkeypatch.setattr(references_module, "analyze_audio_quality", lambda _path: clean_quality)
+    monkeypatch.setattr(
+        references_module,
+        "analyze_performance",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("analysis failed")),
+    )
+    with pytest.raises(RuntimeError, match="analysis failed"):
+        create_reference(
+            actor,
+            source,
+            actor_dir,
+            language="en",
+            styles=[],
+            transcript=transcript,
+            prefer_neural_analysis=False,
+        )
+    assert not list((actor_dir / "references").iterdir())

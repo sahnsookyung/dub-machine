@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import shutil
+from datetime import timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import FileResponse
@@ -12,6 +13,7 @@ from apps.api.schemas import (
     AssistedPreviewCreate,
     AssistedPreviewDecisionCreate,
     BenchmarkComparisonCreate,
+    ComponentPromotionCreate,
     ExportRequest,
     GlossaryEntryCreate,
     LicenseAcceptanceCreate,
@@ -29,6 +31,7 @@ from apps.api.schemas import (
     SegmentActorUpdate,
     SegmentCreate,
     SegmentUpdate,
+    StorageCleanupRequest,
     TranscriptUpdate,
     TranslationActionRequest,
     TranslationMemoryCreate,
@@ -36,8 +39,13 @@ from apps.api.schemas import (
 )
 from apps.api.services import WorkstationService
 from dubcore.benchmark import evaluate_promotion_observations
+from dubcore.maintenance import (
+    find_abandoned_temporary_paths,
+    remove_abandoned_temporary_paths,
+)
 from dubcore.models import (
     AssistedPreviewDecision,
+    ComponentPromotion,
     GlossaryEntry,
     Job,
     LicenseAcceptance,
@@ -191,6 +199,10 @@ async def capabilities(request: Request, store: Store = Depends(get_store)) -> d
         "promotions": [
             promotion.model_dump(mode="json") for promotion in await store.list_route_promotions()
         ],
+        "component_promotions": [
+            promotion.model_dump(mode="json")
+            for promotion in await store.list_component_promotions()
+        ],
     }
 
 
@@ -231,6 +243,37 @@ async def accept_model_license(
 @router.get("/route-promotions")
 async def list_route_promotions(store: Store = Depends(get_store)):
     return await store.list_route_promotions(active_only=False)
+
+
+@router.get("/component-promotions")
+async def list_component_promotions(store: Store = Depends(get_store)):
+    return await store.list_component_promotions(active_only=False)
+
+
+@router.post("/maintenance/storage-cleanup")
+async def storage_cleanup(
+    payload: StorageCleanupRequest,
+    request: Request,
+    store: Store = Depends(get_store),
+):
+    settings = request.app.state.settings
+    artifacts = await store.list_artifacts()
+    candidates = find_abandoned_temporary_paths(
+        settings.data_root,
+        registered_paths={artifact.path for artifact in artifacts},
+        older_than=timedelta(hours=payload.older_than_hours),
+        max_items=payload.max_items,
+    )
+    removed = (
+        [] if payload.dry_run else remove_abandoned_temporary_paths(settings.data_root, candidates)
+    )
+    return {
+        "dry_run": payload.dry_run,
+        "candidate_count": len(candidates),
+        "candidate_bytes": sum(int(item["size_bytes"]) for item in candidates),
+        "candidates": candidates,
+        "removed": removed,
+    }
 
 
 @router.post("/benchmark-comparisons", status_code=status.HTTP_201_CREATED)
@@ -284,16 +327,84 @@ async def promote_route(
         (
             cell
             for cell in report.get("cells", [])
-            if cell.get("source_language") == payload.source_language
+            if cell.get("subject", "route") == "route"
+            and cell.get("source_language") == payload.source_language
             and cell.get("target_language") == payload.target_language
             and cell.get("delivery_label") == payload.delivery_label
-            and cell.get("candidate_route") == payload.route
+            and cell.get("candidate_id", cell.get("candidate_route")) == payload.route
         ),
         None,
     )
-    if not report.get("passed") or not matching_cell or not matching_cell.get("passed"):
+    if not matching_cell or not matching_cell.get("passed"):
         raise HTTPException(status_code=422, detail="the requested benchmark cell did not pass")
     return await store.promote_route(RoutePromotion(**payload.model_dump()))
+
+
+@router.post("/component-promotions", status_code=status.HTTP_201_CREATED)
+async def promote_component(
+    payload: ComponentPromotionCreate,
+    request: Request,
+    store: Store = Depends(get_store),
+):
+    settings = request.app.state.settings
+    actual_manifest_hash = file_sha256(settings.model_manifest)
+    if payload.manifest_hash != actual_manifest_hash:
+        raise HTTPException(
+            status_code=409, detail="benchmark manifest does not match the active manifest"
+        )
+    _manifest, catalog, _ownership = component_catalog(settings.model_manifest)
+    component = catalog.get(payload.component_id)
+    if component is None:
+        raise HTTPException(status_code=404, detail="model component is not configured")
+    requirements = {
+        "asr": {"asr"},
+        "alignment": {"forced_alignment"},
+        "translation": {"literal_translation", "dubbing_adaptation"},
+    }
+    missing = requirements[payload.capability] - set(component.capabilities)
+    if missing:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"{payload.component_id} cannot serve {payload.capability}; "
+                f"missing capabilities: {', '.join(sorted(missing))}"
+            ),
+        )
+    if component.requires_acceptance and (
+        component.terms_digest is None
+        or not await store.has_license_acceptance(payload.component_id, component.terms_digest)
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="the candidate component license terms must be accepted before promotion",
+        )
+    report_path = settings.data_root / "benchmarks" / payload.benchmark_id / "promotion-report.json"
+    if not report_path.is_file():
+        raise HTTPException(
+            status_code=422,
+            detail="a benchmark promotion report is required before activating this component",
+        )
+    report = read_json(report_path)
+    if report.get("manifest_hash") != actual_manifest_hash:
+        raise HTTPException(
+            status_code=409,
+            detail="promotion report was produced with a different model manifest",
+        )
+    matching_cell = next(
+        (
+            cell
+            for cell in report.get("cells", [])
+            if cell.get("subject") == payload.capability
+            and cell.get("source_language") == payload.source_language
+            and cell.get("target_language") == payload.target_language
+            and cell.get("delivery_label") == payload.delivery_label
+            and cell.get("candidate_id", cell.get("candidate_route")) == payload.component_id
+        ),
+        None,
+    )
+    if not matching_cell or not matching_cell.get("passed"):
+        raise HTTPException(status_code=422, detail="the requested benchmark cell did not pass")
+    return await store.promote_component(ComponentPromotion(**payload.model_dump()))
 
 
 @router.get("/artifacts/{artifact_id}")
@@ -719,8 +830,7 @@ async def get_segment_artifacts(
     artifacts["translation_bundle"] = read_json(bundle_path) if bundle_path.is_file() else None
     artifacts["provenance"] = [
         artifact.model_dump(mode="json")
-        for artifact in await store.list_artifacts()
-        if artifact.metadata.get("entity_id") == segment.id
+        for artifact in await store.list_artifacts(entity_id=segment.id)
     ]
     return artifacts
 
@@ -849,6 +959,17 @@ async def get_job(job_id: str, store: Store = Depends(get_store)):
     if job is None:
         raise HTTPException(status_code=404, detail="Job not found")
     return job
+
+
+@router.get("/jobs/{job_id}/lineage")
+async def get_job_lineage(job_id: str, store: Store = Depends(get_store)):
+    job = await store.get_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Job not found")
+    return {
+        "job": job,
+        "stage_runs": await store.list_stage_runs(job_id),
+    }
 
 
 @router.post("/jobs/{job_id}/cancel")

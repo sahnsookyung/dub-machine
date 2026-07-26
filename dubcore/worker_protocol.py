@@ -469,89 +469,123 @@ class ResilientWorker:
         self.disposable.close()
 
 
+def _inference_response(
+    request: WorkerRequest,
+    handlers: Mapping[str, Callable[[WorkerRequest], dict[str, Any]]],
+) -> WorkerResponse:
+    if request.deadline_unix_ms is not None and (
+        request.deadline_unix_ms <= round(time.time() * 1000)
+    ):
+        raise TimeoutError("request deadline expired before execution")
+    handler = handlers.get(request.stage)
+    if handler is None:
+        raise ValueError(f"unsupported worker stage: {request.stage}")
+    started_at = datetime.now(UTC)
+    result = handler(request)
+    return WorkerResponse(
+        request_id=request.request_id,
+        ok=True,
+        result=result,
+        progress=[
+            WorkerProgress(
+                stage=request.stage,
+                state="started",
+                completed=0,
+                total=1,
+                timestamp=started_at,
+            ),
+            WorkerProgress(
+                stage=request.stage,
+                state="completed",
+                completed=1,
+                total=1,
+            ),
+        ],
+    )
+
+
+def _protocol_response(
+    request: WorkerRequest,
+    handlers: Mapping[str, Callable[[WorkerRequest], dict[str, Any]]],
+    capabilities: list[str],
+    unload: Callable[[], None] | None,
+) -> tuple[WorkerResponse, bool]:
+    if request.command == "handshake":
+        return (
+            WorkerResponse(
+                request_id=request.request_id,
+                ok=True,
+                capabilities=capabilities,
+                result={
+                    "pid": os.getpid(),
+                    "protocol_version": 2,
+                    "started_at": datetime.now(UTC).isoformat(),
+                },
+            ),
+            False,
+        )
+    if request.command in {"shutdown", "unload"}:
+        if unload is not None:
+            unload()
+        return (
+            WorkerResponse(request_id=request.request_id, ok=True),
+            request.command == "shutdown",
+        )
+    if request.command == "cancel":
+        return (
+            WorkerResponse(
+                request_id=request.request_id,
+                ok=False,
+                error=(
+                    "the active single-flight request must be cancelled by terminating the worker"
+                ),
+                error_type="CancellationRequiresRestart",
+                retryable=True,
+            ),
+            False,
+        )
+    return _inference_response(request, handlers), False
+
+
+def _protocol_error_response(
+    request: WorkerRequest | None,
+    error: Exception,
+) -> WorkerResponse:
+    return WorkerResponse(
+        request_id=request.request_id if request is not None else "invalid",
+        ok=False,
+        error=f"{type(error).__name__}: {error}",
+        error_type=type(error).__name__,
+        retryable=isinstance(error, (TimeoutError, OSError)),
+    )
+
+
 def serve_worker(
     handlers: Mapping[str, Callable[[WorkerRequest], dict[str, Any]]],
     *,
     capabilities: list[str],
     unload: Callable[[], None] | None = None,
-) -> int:
+) -> None:
     """Serve protocol-v2 requests on stdio without writing non-protocol output."""
 
     for line in sys.stdin:
         if not line.strip():
             continue
         request: WorkerRequest | None = None
+        should_shutdown = False
         try:
             request = WorkerRequest.model_validate_json(line)
-            if request.command == "handshake":
-                response = WorkerResponse(
-                    request_id=request.request_id,
-                    ok=True,
-                    capabilities=capabilities,
-                    result={
-                        "pid": os.getpid(),
-                        "protocol_version": 2,
-                        "started_at": datetime.now(UTC).isoformat(),
-                    },
-                )
-            elif request.command == "shutdown":
-                if unload is not None:
-                    unload()
-                response = WorkerResponse(request_id=request.request_id, ok=True)
-                print(response.model_dump_json(), flush=True)
-                return 0
-            elif request.command == "unload":
-                if unload is not None:
-                    unload()
-                response = WorkerResponse(request_id=request.request_id, ok=True)
-            elif request.command == "cancel":
-                response = WorkerResponse(
-                    request_id=request.request_id,
-                    ok=False,
-                    error="the active single-flight request must be cancelled by terminating the worker",
-                    error_type="CancellationRequiresRestart",
-                    retryable=True,
-                )
-            else:
-                if request.deadline_unix_ms is not None and (
-                    request.deadline_unix_ms <= round(time.time() * 1000)
-                ):
-                    raise TimeoutError("request deadline expired before execution")
-                handler = handlers.get(request.stage)
-                if handler is None:
-                    raise ValueError(f"unsupported worker stage: {request.stage}")
-                started_at = datetime.now(UTC)
-                response = WorkerResponse(
-                    request_id=request.request_id,
-                    ok=True,
-                    result=handler(request),
-                    progress=[
-                        WorkerProgress(
-                            stage=request.stage,
-                            state="started",
-                            completed=0,
-                            total=1,
-                            timestamp=started_at,
-                        ),
-                        WorkerProgress(
-                            stage=request.stage,
-                            state="completed",
-                            completed=1,
-                            total=1,
-                        ),
-                    ],
-                )
-        except Exception as exc:
-            request_id = request.request_id if request is not None else "invalid"
-            response = WorkerResponse(
-                request_id=request_id,
-                ok=False,
-                error=f"{type(exc).__name__}: {exc}",
-                error_type=type(exc).__name__,
-                retryable=isinstance(exc, (TimeoutError, OSError)),
+            response, should_shutdown = _protocol_response(
+                request,
+                handlers,
+                capabilities,
+                unload,
             )
+        except Exception as exc:
+            response = _protocol_error_response(request, exc)
         print(response.model_dump_json(), flush=True)
-    return 0
+        if should_shutdown:
+            return
 
 
 def execute_worker_request(
@@ -586,7 +620,7 @@ def run_worker_cli(
     handlers: Mapping[str, Callable[[WorkerRequest], dict[str, Any]]],
     execute: Callable[[Path, Path], int],
     *,
-    serve: Callable[..., int] = serve_worker,
+    serve: Callable[..., object] = serve_worker,
     unload: Callable[[], None] | None = None,
 ) -> None:
     """Dispatch a worker's persistent or validated one-shot protocol mode."""
@@ -596,7 +630,8 @@ def run_worker_cli(
     parser.add_argument("--serve", action="store_true")
     arguments = parser.parse_args()
     if arguments.serve:
-        raise SystemExit(serve(handlers, capabilities=sorted(handlers), unload=unload))
+        serve(handlers, capabilities=sorted(handlers), unload=unload)
+        return
     if arguments.request is None or arguments.response is None:
         parser.error("--request and --response are required without --serve")
         return

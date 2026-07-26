@@ -12,6 +12,7 @@ from dubcore.models import (
     Emphasis,
     LanguageCode,
     Pause,
+    PromotionCapability,
     RenderRatings,
     RequestedRenderRoute,
     Transcript,
@@ -218,11 +219,29 @@ class RoutePromotionCreate(BaseModel):
     benchmark_id: str = Field(min_length=1)
 
 
+class ComponentPromotionCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    source_language: LanguageCode
+    target_language: LanguageCode
+    delivery_label: DeliveryLabel | Literal["*"] = "*"
+    capability: PromotionCapability
+    component_id: str = Field(min_length=1, max_length=200)
+    manifest_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+    benchmark_id: str = Field(min_length=1, max_length=100)
+
+
 class BenchmarkComparisonCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
     benchmark_id: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
     observations: list[PromotionObservation] = Field(min_length=1)
     noninferiority_margin: float = Field(default=0.0, ge=0, le=1)
+
+
+class StorageCleanupRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    dry_run: bool = True
+    older_than_hours: int = Field(default=24, ge=24, le=24 * 365)
+    max_items: int = Field(default=1_000, ge=1, le=10_000)
 
 
 class GlossaryEntryCreate(BaseModel):

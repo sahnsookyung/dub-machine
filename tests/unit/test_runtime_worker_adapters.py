@@ -107,8 +107,7 @@ def test_worker_main_dispatches_file_and_server_modes(worker, tmp_path: Path, mo
 
     monkeypatch.setattr(worker, "serve_worker", lambda *args, **kwargs: 7)
     monkeypatch.setattr(sys, "argv", ["worker", "--serve"])
-    with pytest.raises(SystemExit, match="7"):
-        worker.main()
+    assert worker.main() is None
 
     monkeypatch.setattr(sys, "argv", ["worker"])
     with pytest.raises(SystemExit) as missing_paths:

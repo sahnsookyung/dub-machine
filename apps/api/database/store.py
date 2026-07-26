@@ -17,6 +17,7 @@ from dubcore.models import (
     Artifact,
     AssistedPreview,
     AssistedPreviewDecision,
+    ComponentPromotion,
     ConsentGrant,
     GlossaryEntry,
     Job,
@@ -38,7 +39,9 @@ from dubcore.models import (
 
 ModelT = TypeVar("ModelT", bound=BaseModel)
 
-LATEST_SCHEMA_VERSION = 5
+LATEST_SCHEMA_VERSION = 7
+BEGIN_IMMEDIATE = "BEGIN IMMEDIATE"
+SQLITE_BATCH_SIZE = 900
 
 SCHEMA_V1 = """
 PRAGMA journal_mode=WAL;
@@ -298,6 +301,36 @@ BEGIN
 END;
 """
 
+MIGRATION_6 = """
+CREATE TABLE component_promotions (
+    id TEXT PRIMARY KEY,
+    source_language TEXT NOT NULL,
+    target_language TEXT NOT NULL,
+    delivery_label TEXT NOT NULL,
+    capability TEXT NOT NULL,
+    component_id TEXT NOT NULL,
+    active INTEGER NOT NULL,
+    data_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX active_component_promotion
+ON component_promotions(
+    source_language, target_language, delivery_label, capability
+)
+WHERE active = 1;
+CREATE INDEX component_promotions_cell
+ON component_promotions(
+    source_language, target_language, delivery_label, capability, created_at
+);
+"""
+
+MIGRATION_7 = """
+CREATE INDEX artifacts_entity_created
+ON artifacts(json_extract(data_json, '$.metadata.entity_id'), created_at);
+CREATE INDEX artifacts_project_created
+ON artifacts(json_extract(data_json, '$.metadata.project_id'), created_at);
+"""
+
 
 def _json(model_or_value: BaseModel | dict[str, Any] | list[Any]) -> str:
     if isinstance(model_or_value, BaseModel):
@@ -340,6 +373,8 @@ class Store:
                 2: MIGRATION_3,
                 3: MIGRATION_4,
                 4: MIGRATION_5,
+                5: MIGRATION_6,
+                6: MIGRATION_7,
             }
             while version < LATEST_SCHEMA_VERSION:
                 if version == 0:
@@ -365,7 +400,7 @@ class Store:
     ) -> int:
         """Apply one schema step atomically and fence concurrent initializers."""
 
-        await connection.execute("BEGIN IMMEDIATE")
+        await connection.execute(BEGIN_IMMEDIATE)
         try:
             cursor = await connection.execute("PRAGMA user_version")
             actual_version = int((await cursor.fetchone())[0])
@@ -472,6 +507,54 @@ class Store:
             cursor = await connection.execute(query, tuple(parameters))
             rows = await cursor.fetchall()
         return [model_type.model_validate_json(row["data_json"]) for row in rows]
+
+    async def _get_models_by_ids(
+        self,
+        table: str,
+        model_type: type[ModelT],
+        identifiers: Iterable[str],
+    ) -> dict[str, ModelT]:
+        unique_ids = list(dict.fromkeys(identifiers))
+        if not unique_ids:
+            return {}
+        models: dict[str, ModelT] = {}
+        async with self.connect() as connection:
+            for offset in range(0, len(unique_ids), SQLITE_BATCH_SIZE):
+                batch = unique_ids[offset : offset + SQLITE_BATCH_SIZE]
+                placeholders = ",".join("?" for _ in batch)
+                cursor = await connection.execute(
+                    f"SELECT id,data_json FROM {table} WHERE id IN ({placeholders})",
+                    batch,
+                )
+                for row in await cursor.fetchall():
+                    models[str(row["id"])] = model_type.model_validate_json(row["data_json"])
+        return models
+
+    async def _list_models_by_values(
+        self,
+        table: str,
+        model_type: type[ModelT],
+        *,
+        column: str,
+        values: Iterable[str],
+    ) -> list[ModelT]:
+        unique_values = list(dict.fromkeys(values))
+        if not unique_values:
+            return []
+        models: list[ModelT] = []
+        async with self.connect() as connection:
+            for offset in range(0, len(unique_values), SQLITE_BATCH_SIZE):
+                batch = unique_values[offset : offset + SQLITE_BATCH_SIZE]
+                placeholders = ",".join("?" for _ in batch)
+                cursor = await connection.execute(
+                    f"SELECT data_json FROM {table} WHERE {column} IN ({placeholders})",
+                    batch,
+                )
+                models.extend(
+                    model_type.model_validate_json(row["data_json"])
+                    for row in await cursor.fetchall()
+                )
+        return models
 
     async def create_project(self, project: Project) -> Project:
         await self._insert_model(
@@ -672,7 +755,7 @@ class Store:
         if grant.actor_id != actor.id or actor.active_consent_grant_id != grant.id:
             raise ValueError("actor and active consent grant do not match")
         async with self.connect() as connection:
-            await connection.execute("BEGIN IMMEDIATE")
+            await connection.execute(BEGIN_IMMEDIATE)
             await connection.execute(
                 "INSERT INTO actors(id,data_json,created_at) VALUES(?,?,?)",
                 (actor.id, _json(actor), actor.created_at.isoformat()),
@@ -698,6 +781,9 @@ class Store:
     async def get_actor(self, actor_id: str) -> Actor | None:
         return await self._get_model("actors", actor_id, Actor)
 
+    async def get_actors(self, actor_ids: Iterable[str]) -> dict[str, Actor]:
+        return await self._get_models_by_ids("actors", Actor, actor_ids)
+
     async def list_actors(self) -> list[Actor]:
         return await self._list_models("actors", Actor)
 
@@ -715,7 +801,7 @@ class Store:
         if grant.actor_id != actor.id or actor.active_consent_grant_id != grant.id:
             raise ValueError("actor and active consent grant do not match")
         async with self.connect() as connection:
-            await connection.execute("BEGIN IMMEDIATE")
+            await connection.execute(BEGIN_IMMEDIATE)
             cursor = await connection.execute("SELECT 1 FROM actors WHERE id=?", (actor.id,))
             if await cursor.fetchone() is None:
                 await connection.rollback()
@@ -756,6 +842,13 @@ class Store:
     async def get_reference(self, reference_id: str) -> ActorReference | None:
         return await self._get_model("actor_references", reference_id, ActorReference)
 
+    async def get_references(self, reference_ids: Iterable[str]) -> dict[str, ActorReference]:
+        return await self._get_models_by_ids(
+            "actor_references",
+            ActorReference,
+            reference_ids,
+        )
+
     async def list_references(self, actor_id: str) -> list[ActorReference]:
         return await self._list_models(
             "actor_references",
@@ -776,6 +869,9 @@ class Store:
     async def get_render(self, render_id: str) -> RenderAttempt | None:
         return await self._get_model("render_attempts", render_id, RenderAttempt)
 
+    async def get_renders(self, render_ids: Iterable[str]) -> dict[str, RenderAttempt]:
+        return await self._get_models_by_ids("render_attempts", RenderAttempt, render_ids)
+
     async def list_renders(self, segment_id: str) -> list[RenderAttempt]:
         return await self._list_models(
             "render_attempts",
@@ -784,9 +880,21 @@ class Store:
             parameters=(segment_id,),
         )
 
+    async def list_renders_for_segments(
+        self,
+        segment_ids: Iterable[str],
+    ) -> list[RenderAttempt]:
+        renders = await self._list_models_by_values(
+            "render_attempts",
+            RenderAttempt,
+            column="segment_id",
+            values=segment_ids,
+        )
+        return sorted(renders, key=lambda render: render.created_at)
+
     async def create_artifact(self, artifact: Artifact) -> Artifact:
         async with self.connect() as connection:
-            await connection.execute("BEGIN IMMEDIATE")
+            await connection.execute(BEGIN_IMMEDIATE)
             cursor = await connection.execute(
                 "SELECT data_json FROM artifacts WHERE id=?", (artifact.id,)
             )
@@ -856,7 +964,12 @@ class Store:
         return await self._get_model("artifacts", artifact_id, Artifact)
 
     async def list_artifacts(
-        self, *, kind: str | None = None, producer: str | None = None
+        self,
+        *,
+        kind: str | None = None,
+        producer: str | None = None,
+        entity_id: str | None = None,
+        project_id: str | None = None,
     ) -> list[Artifact]:
         clauses: list[str] = []
         parameters: list[str] = []
@@ -866,6 +979,12 @@ class Store:
         if producer is not None:
             clauses.append("producer=?")
             parameters.append(producer)
+        if entity_id is not None:
+            clauses.append("json_extract(data_json, '$.metadata.entity_id')=?")
+            parameters.append(entity_id)
+        if project_id is not None:
+            clauses.append("json_extract(data_json, '$.metadata.project_id')=?")
+            parameters.append(project_id)
         return await self._list_models(
             "artifacts",
             Artifact,
@@ -923,6 +1042,7 @@ class Store:
         status: StageRunStatus,
         *,
         output_artifact_ids: list[str] | None = None,
+        metrics: dict[str, int | float | str | bool | None] | None = None,
         error: str | None = None,
     ) -> StageRun:
         if status is StageRunStatus.RUNNING:
@@ -936,6 +1056,7 @@ class Store:
             update={
                 "status": status,
                 "output_artifact_ids": output_artifact_ids or [],
+                "metrics": metrics or {},
                 "error": error,
                 "finished_at": utc_now(),
             }
@@ -968,6 +1089,15 @@ class Store:
             order_by="started_at",
         )
 
+    async def list_stage_runs_for_jobs(self, job_ids: Iterable[str]) -> list[StageRun]:
+        runs = await self._list_models_by_values(
+            "stage_runs",
+            StageRun,
+            column="job_id",
+            values=job_ids,
+        )
+        return sorted(runs, key=lambda run: run.started_at)
+
     async def create_consent_grant(self, grant: ConsentGrant) -> ConsentGrant:
         await self._insert_model(
             "consent_grants",
@@ -984,6 +1114,12 @@ class Store:
 
     async def get_consent_grant(self, grant_id: str) -> ConsentGrant | None:
         return await self._get_model("consent_grants", grant_id, ConsentGrant)
+
+    async def get_consent_grants(
+        self,
+        grant_ids: Iterable[str],
+    ) -> dict[str, ConsentGrant]:
+        return await self._get_models_by_ids("consent_grants", ConsentGrant, grant_ids)
 
     async def list_consent_grants(self, actor_id: str) -> list[ConsentGrant]:
         return await self._list_models(
@@ -1027,7 +1163,7 @@ class Store:
 
     async def promote_route(self, promotion: RoutePromotion) -> RoutePromotion:
         async with self.connect() as connection:
-            await connection.execute("BEGIN IMMEDIATE")
+            await connection.execute(BEGIN_IMMEDIATE)
             if promotion.active:
                 await connection.execute(
                     """
@@ -1070,6 +1206,62 @@ class Store:
             rows = await cursor.fetchall()
         return [
             RoutePromotion.model_validate_json(row["data_json"]).model_copy(
+                update={"active": bool(row["active"])}
+            )
+            for row in rows
+        ]
+
+    async def promote_component(self, promotion: ComponentPromotion) -> ComponentPromotion:
+        async with self.connect() as connection:
+            await connection.execute(BEGIN_IMMEDIATE)
+            if promotion.active:
+                await connection.execute(
+                    """
+                    UPDATE component_promotions SET active=0
+                    WHERE source_language=? AND target_language=? AND delivery_label=?
+                        AND capability=? AND active=1
+                    """,
+                    (
+                        promotion.source_language,
+                        promotion.target_language,
+                        promotion.delivery_label,
+                        promotion.capability,
+                    ),
+                )
+            await connection.execute(
+                """
+                INSERT INTO component_promotions(
+                    id,source_language,target_language,delivery_label,capability,
+                    component_id,active,data_json,created_at
+                ) VALUES(?,?,?,?,?,?,?,?,?)
+                """,
+                (
+                    promotion.id,
+                    promotion.source_language,
+                    promotion.target_language,
+                    promotion.delivery_label,
+                    promotion.capability,
+                    promotion.component_id,
+                    int(promotion.active),
+                    _json(promotion),
+                    promotion.created_at.isoformat(),
+                ),
+            )
+            await connection.commit()
+        return promotion
+
+    async def list_component_promotions(
+        self, *, active_only: bool = True
+    ) -> list[ComponentPromotion]:
+        query = "SELECT data_json,active FROM component_promotions"
+        if active_only:
+            query += " WHERE active=1"
+        query += " ORDER BY created_at"
+        async with self.connect() as connection:
+            cursor = await connection.execute(query)
+            rows = await cursor.fetchall()
+        return [
+            ComponentPromotion.model_validate_json(row["data_json"]).model_copy(
                 update={"active": bool(row["active"])}
             )
             for row in rows
@@ -1129,7 +1321,7 @@ class Store:
 
         payload_json = _json(job.payload)
         async with self.connect() as connection:
-            await connection.execute("BEGIN IMMEDIATE")
+            await connection.execute(BEGIN_IMMEDIATE)
             cursor = await connection.execute(
                 """
                 SELECT * FROM jobs
@@ -1202,7 +1394,7 @@ class Store:
             "assisted_preview": JobStatus.RUNNING_ANALYSIS,
         }
         async with self.connect() as connection:
-            await connection.execute("BEGIN IMMEDIATE")
+            await connection.execute(BEGIN_IMMEDIATE)
             active_cursor = await connection.execute(
                 "SELECT * FROM jobs WHERE status LIKE 'RUNNING_%' ORDER BY updated_at LIMIT 1"
             )
@@ -1372,7 +1564,7 @@ class Store:
 
     async def request_job_cancellation(self, job_id: str) -> Job:
         async with self.connect() as connection:
-            await connection.execute("BEGIN IMMEDIATE")
+            await connection.execute(BEGIN_IMMEDIATE)
             cursor = await connection.execute("SELECT * FROM jobs WHERE id=?", (job_id,))
             row = await cursor.fetchone()
             if row is None:

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import shutil
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -45,6 +46,12 @@ class WorkstationService:
         self.settings = settings
         self.store = store
         self.jobs = JobHandlers(settings, store, self.project_dir, self.segment_dir)
+        self._job_notifier: Callable[[], None] | None = None
+
+    def set_job_notifier(self, notifier: Callable[[], None] | None) -> None:
+        """Attach the optional in-process worker wake signal."""
+
+        self._job_notifier = notifier
 
     def project_dir(self, project_id: str) -> Path:
         return self.settings.data_root / project_id
@@ -219,10 +226,13 @@ class WorkstationService:
         )
 
     async def enqueue(self, kind: str, entity_id: str, payload: dict[str, Any]) -> Job:
-        return await self.store.enqueue_unique(
+        job = await self.store.enqueue_unique(
             Job(kind=kind, entity_id=entity_id, payload=payload),
             max_queued_jobs=self.settings.max_queued_jobs,
         )
+        if self._job_notifier is not None:
+            self._job_notifier()
+        return job
 
     async def update_segment_details(self, segment: Segment, payload: SegmentUpdate) -> Segment:
         self._assert_expected_revision(segment, payload.expected_revision)

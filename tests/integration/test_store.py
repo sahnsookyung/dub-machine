@@ -10,11 +10,23 @@ import aiosqlite
 import pytest
 
 import apps.api.database.store as store_module
-from apps.api.database.store import MIGRATION_2, MIGRATION_3, SCHEMA_V1, Store
+from apps.api.database.store import (
+    LATEST_SCHEMA_VERSION,
+    MIGRATION_2,
+    MIGRATION_3,
+    SCHEMA_V1,
+    Store,
+)
 from dubcore.models import (
+    Actor,
+    ActorConsent,
+    ActorReference,
     Artifact,
     AssistedPreview,
     AssistedPreviewDecision,
+    AudioQuality,
+    ComponentPromotion,
+    ConsentGrant,
     GlossaryEntry,
     Job,
     JobStatus,
@@ -24,6 +36,7 @@ from dubcore.models import (
     RenderAttempt,
     RenderRatings,
     Segment,
+    StageRun,
     Transcript,
     TranslationCandidate,
     TranslationMemoryEntry,
@@ -112,7 +125,7 @@ async def test_store_claims_job_once_and_render_metadata_is_immutable(tmp_path: 
 
     async with aiosqlite.connect(store.database_path) as connection:
         version = (await (await connection.execute("PRAGMA user_version")).fetchone())[0]
-    assert version == 5
+    assert version == LATEST_SCHEMA_VERSION
 
 
 @pytest.mark.asyncio
@@ -266,7 +279,7 @@ async def test_store_migrates_v2_duration_history_for_idempotent_renders(
                 await connection.execute("PRAGMA table_info(duration_observations)")
             ).fetchall()
         }
-    assert version == 5
+    assert version == LATEST_SCHEMA_VERSION
     assert "render_id" in columns
 
 
@@ -489,3 +502,206 @@ async def test_artifact_retry_returns_original_creation_record(tmp_path: Path) -
     retried = artifact.model_copy(update={"created_at": created_at + timedelta(seconds=1)})
     stored = await store.create_artifact(retried)
     assert stored.created_at == created_at
+
+
+@pytest.mark.asyncio
+async def test_artifact_scope_filters_use_metadata_indexes(tmp_path: Path) -> None:
+    store = Store(tmp_path / "db.sqlite3")
+    await store.initialize()
+    common = {
+        "kind": "audio",
+        "sha256": "1" * 64,
+        "path": tmp_path / "audio.wav",
+        "producer": "test",
+        "parameters_hash": "2" * 64,
+    }
+    matching = Artifact(
+        id="artifact_matching",
+        metadata={"entity_id": "segment_1", "project_id": "project_1"},
+        **common,
+    )
+    unrelated = Artifact(
+        id="artifact_unrelated",
+        metadata={"entity_id": "segment_2", "project_id": "project_2"},
+        **common,
+    )
+    await store.create_artifact(matching)
+    await store.create_artifact(unrelated)
+
+    assert await store.list_artifacts(entity_id="segment_1") == [matching]
+    assert await store.list_artifacts(project_id="project_2") == [unrelated]
+
+    async with aiosqlite.connect(store.database_path) as connection:
+        entity_plan = await (
+            await connection.execute(
+                """
+                EXPLAIN QUERY PLAN
+                SELECT data_json FROM artifacts
+                WHERE json_extract(data_json, '$.metadata.entity_id')=?
+                """,
+                ("segment_1",),
+            )
+        ).fetchall()
+        project_plan = await (
+            await connection.execute(
+                """
+                EXPLAIN QUERY PLAN
+                SELECT data_json FROM artifacts
+                WHERE json_extract(data_json, '$.metadata.project_id')=?
+                """,
+                ("project_1",),
+            )
+        ).fetchall()
+    assert "artifacts_entity_created" in " ".join(str(row) for row in entity_plan)
+    assert "artifacts_project_created" in " ".join(str(row) for row in project_plan)
+
+
+@pytest.mark.asyncio
+async def test_store_batches_export_graph_reads(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setattr(store_module, "SQLITE_BATCH_SIZE", 1)
+    store = Store(tmp_path / "db.sqlite3")
+    await store.initialize()
+    project = await store.create_project(
+        Project(name="Film", source_language="ko", target_language="en")
+    )
+    segment = await store.create_segment(
+        Segment(
+            project_id=project.id,
+            start_ms=0,
+            end_ms=1_000,
+            source_language="ko",
+            target_language="en",
+            target_duration_ms=1_000,
+        )
+    )
+    consent = ActorConsent(
+        granted=True,
+        granted_by="Actor",
+        granted_at=datetime(2026, 1, 1, tzinfo=UTC),
+        permitted_uses=["voice_synthesis"],
+    )
+    actor = Actor(name="Actor", consent=consent)
+    grant = ConsentGrant(
+        actor_id=actor.id,
+        version=1,
+        **consent.model_dump(),
+    )
+    actor = actor.model_copy(update={"active_consent_grant_id": grant.id})
+    await store.create_actor_with_grant(actor, grant)
+    reference = ActorReference(
+        actor_id=actor.id,
+        clip_id="clip_1",
+        path=tmp_path / "reference.wav",
+        language="en",
+        style=["neutral"],
+        duration_ms=1_000,
+        median_f0_hz=200,
+        pitch_variability_st=1,
+        speech_rate=2,
+        voiced_ratio=0.8,
+        intensity=0.5,
+        snr_estimate_db=30,
+        transcript="Reference",
+        quality=AudioQuality(
+            duration_ms=1_000,
+            peak_dbfs=-3,
+            rms_dbfs=-18,
+            dc_offset=0,
+            clipped_sample_ratio=0,
+            silence_ratio=0,
+            snr_estimate_db=30,
+        ),
+    )
+    await store.create_reference(reference)
+    render = RenderAttempt(
+        segment_id=segment.id,
+        route="demo",
+        models={},
+        seed=1,
+        translation_candidate=TranslationCandidate(
+            text="Stay",
+            register="neutral",
+            estimated_duration_ms=1_000,
+        ),
+        performance_instruction="Stay calm",
+        actor_reference_id=reference.id,
+        actor_reference_path=reference.path,
+        raw_duration_ms=1_000,
+        final_duration_ms=1_000,
+        round_trip_asr=None,
+        qa_report_path=tmp_path / "qa.json",
+        output_path=tmp_path / "render.wav",
+        watermark_present=False,
+        consent_grant_id=grant.id,
+    )
+    second_render = render.model_copy(
+        update={
+            "id": "render_second",
+            "created_at": render.created_at + timedelta(seconds=1),
+        }
+    )
+    await store.create_render(render)
+    await store.create_render(second_render)
+    first_run = StageRun(job_id="job_1", stage="render", request_hash="0" * 64)
+    second_run = StageRun(
+        job_id="job_2",
+        stage="mix",
+        request_hash="1" * 64,
+        started_at=first_run.started_at + timedelta(seconds=1),
+    )
+    await store.create_stage_run(first_run)
+    await store.create_stage_run(second_run)
+
+    assert await store.get_actors([actor.id, actor.id, "missing"]) == {actor.id: actor}
+    assert await store.get_references([reference.id, "missing"]) == {reference.id: reference}
+    assert await store.get_consent_grants([grant.id, "missing"]) == {grant.id: grant}
+    assert await store.get_renders([second_render.id, render.id]) == {
+        render.id: render,
+        second_render.id: second_render,
+    }
+    assert await store.list_renders_for_segments([segment.id, segment.id]) == [
+        render,
+        second_render,
+    ]
+    assert await store.list_stage_runs_for_jobs(["job_2", "job_1", "job_2"]) == [
+        first_run,
+        second_run,
+    ]
+    assert await store.get_renders([]) == {}
+    assert await store.list_stage_runs_for_jobs([]) == []
+
+
+@pytest.mark.asyncio
+async def test_component_promotions_are_append_only_and_one_is_active_per_cell(
+    tmp_path: Path,
+) -> None:
+    store = Store(tmp_path / "db.sqlite3")
+    await store.initialize()
+    first = ComponentPromotion(
+        source_language="ko",
+        target_language="en",
+        delivery_label="*",
+        capability="asr",
+        component_id="asr.whisper",
+        manifest_hash="1" * 64,
+        benchmark_id="asr-control",
+    )
+    second = first.model_copy(
+        update={
+            "id": "component-promotion_qwen",
+            "component_id": "asr.qwen3",
+            "benchmark_id": "asr-candidate",
+            "created_at": first.created_at + timedelta(seconds=1),
+        }
+    )
+
+    await store.promote_component(first)
+    await store.promote_component(second)
+
+    active = await store.list_component_promotions()
+    history = await store.list_component_promotions(active_only=False)
+    assert active == [second]
+    assert [item.active for item in history] == [False, True]

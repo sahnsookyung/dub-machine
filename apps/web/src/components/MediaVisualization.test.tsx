@@ -129,6 +129,31 @@ describe("media visualization", () => {
     expect(context.stroke).toHaveBeenCalled();
   });
 
+  it("skips unavailable canvases and contours with fewer than two points", () => {
+    const getContext = vi
+      .spyOn(HTMLCanvasElement.prototype, "getContext")
+      .mockReturnValueOnce(null);
+    const { rerender } = render(<ProsodyPlot pitch={[]} energy={[]} />);
+    expect(getContext).toHaveBeenCalled();
+
+    const context = {
+      scale: vi.fn(),
+      clearRect: vi.fn(),
+      beginPath: vi.fn(),
+      moveTo: vi.fn(),
+      lineTo: vi.fn(),
+      stroke: vi.fn(),
+      strokeStyle: "",
+      globalAlpha: 1,
+      lineWidth: 1,
+    } as unknown as CanvasRenderingContext2D;
+    getContext.mockReturnValue(context);
+    vi.stubGlobal("devicePixelRatio", 0);
+    rerender(<ProsodyPlot pitch={[null]} energy={[0]} />);
+    expect(context.scale).toHaveBeenCalledWith(1, 1);
+    expect(context.lineTo).toHaveBeenCalledTimes(1);
+  });
+
   it("controls waveform playback, selection bounds, and cleanup", () => {
     const { unmount } = render(
       <Waveform url="/api/media/one/audio" startMs={100} endMs={900} />,

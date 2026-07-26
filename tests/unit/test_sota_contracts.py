@@ -6,15 +6,19 @@ from pathlib import Path
 import pytest
 
 from dubcore.benchmark import (
+    BenchmarkCase,
+    BenchmarkCorpus,
     PromotionObservation,
     evaluate_promotion_observations,
+    validate_tier_corpus,
 )
 from dubcore.models import (
+    ComponentPromotion,
     ConsentGrant,
     RoutePromotion,
 )
 from dubcore.provenance import build_artifact
-from dubcore.routing import RouteRegistry, normalize_route
+from dubcore.routing import ComponentRegistry, RouteRegistry, normalize_route
 from dubcore.worker_protocol import ModelManifest, component_catalog, load_model_packs
 
 
@@ -116,6 +120,87 @@ def test_benchmark_promotion_requires_held_out_confidence_and_recovery() -> None
     report = evaluate_promotion_observations(failed)
     assert not report["passed"]
     assert "candidate route encountered OOM" in report["cells"][0]["reasons"]
+
+
+def test_benchmark_promotion_enforces_each_cell_and_rejects_duplicate_ratings() -> None:
+    passing = _passing_observations()
+    incomplete = [
+        observation.model_copy(
+            update={
+                "line_id": f"ja-{observation.line_id}",
+                "source_language": "ja",
+                "target_language": "en",
+            }
+        )
+        for observation in passing
+        if observation.line_id != "line_119"
+    ]
+    report = evaluate_promotion_observations([*passing, *incomplete])
+    cells = {(cell["source_language"], cell["target_language"]): cell for cell in report["cells"]}
+    assert cells[("ko", "en")]["passed"]
+    assert not cells[("ja", "en")]["passed"]
+    assert not report["passed"]
+
+    with pytest.raises(ValueError, match="duplicate blinded observations"):
+        evaluate_promotion_observations([passing[0], passing[0]])
+
+
+def test_component_registry_promotes_only_the_matching_capability_and_cell() -> None:
+    promotion = ComponentPromotion(
+        source_language="ko",
+        target_language="en",
+        delivery_label="*",
+        capability="asr",
+        component_id="asr.qwen3",
+        manifest_hash="0" * 64,
+        benchmark_id="asr-held-out",
+    )
+    registry = ComponentRegistry([promotion])
+    assert registry.resolve("asr", "asr.whisper", "ko", "en") == "asr.qwen3"
+    assert registry.resolve("asr", "asr.whisper", "ja", "en") == "asr.whisper"
+    assert (
+        registry.resolve("translation", "translation.qwen3_8b", "ko", "en")
+        == "translation.qwen3_8b"
+    )
+
+
+def test_smoke_corpus_requires_declared_routes_in_every_language_direction(
+    tmp_path: Path,
+) -> None:
+    cases = [
+        BenchmarkCase(
+            id=f"{source}-{target}-{index}",
+            source_audio=tmp_path / f"{index}.wav",
+            source_language=source,
+            target_language=target,
+            source_text="source",
+            target_text="target",
+            target_duration_ms=1_000,
+            actor_id="actor",
+            actor_reference_id="reference",
+            actor_reference=tmp_path / "reference.wav",
+            style="neutral",
+            routes=["expressive_vc"] if index else ["direct_moss_local"],
+        )
+        for index, (source, target) in enumerate(
+            [
+                ("ko", "en"),
+                ("en", "ko"),
+                ("ko", "ja"),
+                ("ja", "ko"),
+                ("en", "ja"),
+                ("ja", "en"),
+            ]
+            * 5
+        )
+    ]
+    corpus = BenchmarkCorpus(
+        name="route coverage",
+        routes_under_test=["direct_moss_local"],
+        cases=cases,
+    )
+    with pytest.raises(ValueError, match="direct_moss_local is missing language directions"):
+        validate_tier_corpus(corpus, "smoke")
 
 
 def test_manifest_rejects_non_exact_revision() -> None:

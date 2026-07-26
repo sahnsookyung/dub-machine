@@ -3,16 +3,35 @@ import { useEffect, useState } from "react";
 import { api } from "../api";
 import type { CapabilityReport, Job } from "../types";
 
+interface CleanupReport {
+  candidate_count: number;
+  candidate_bytes: number;
+  removed: string[];
+}
+
 export function SystemPanel({ job }: { job: Job | null }) {
   const [report, setReport] = useState<CapabilityReport | null>(null);
   const [open, setOpen] = useState(false);
   const [acceptedBy, setAcceptedBy] = useState("local-user");
+  const [cleanup, setCleanup] = useState<CleanupReport | null>(null);
+  const [cleanupError, setCleanupError] = useState("");
 
   const load = () =>
     api
       .get<CapabilityReport>("/capabilities")
       .then(setReport)
       .catch(() => setReport(null));
+
+  const runCleanup = (dryRun: boolean) => {
+    setCleanupError("");
+    return api
+      .post<CleanupReport>("/maintenance/storage-cleanup", {
+        dry_run: dryRun,
+        older_than_hours: 24,
+      })
+      .then(setCleanup)
+      .catch((error: Error) => setCleanupError(error.message));
+  };
 
   useEffect(() => {
     if (!open) return;
@@ -22,6 +41,7 @@ export function SystemPanel({ job }: { job: Job | null }) {
   return (
     <div className="system-panel">
       <button
+        type="button"
         className="outline-button"
         onClick={() => setOpen((value) => !value)}
         aria-expanded={open}
@@ -35,6 +55,10 @@ export function SystemPanel({ job }: { job: Job | null }) {
             {report?.offline ? "OFFLINE" : "ONLINE"} · limit{" "}
             {report?.resource_limit_gb ?? "—"} GB · manifest{" "}
             {report?.manifest_hash.slice(0, 10) ?? "loading"}
+          </small>
+          <small>
+            {report?.promotions?.length ?? 0} route promotions ·{" "}
+            {report?.component_promotions?.length ?? 0} component promotions
           </small>
           {job && (
             <p>
@@ -75,6 +99,7 @@ export function SystemPanel({ job }: { job: Job | null }) {
                       </a>
                     )}
                     <button
+                      type="button"
                       disabled={!acceptedBy.trim() || !component.terms_digest}
                       onClick={() =>
                         api
@@ -92,6 +117,36 @@ export function SystemPanel({ job }: { job: Job | null }) {
                 )}
               </p>
             ))}
+          </details>
+          <details>
+            <summary>Temporary storage maintenance</summary>
+            <p>
+              Only abandoned staging paths older than 24 hours are eligible. Immutable
+              artifact paths are always excluded.
+            </p>
+            <button
+              type="button"
+              onClick={() => runCleanup(true)}
+            >
+              SCAN TEMP STORAGE
+            </button>
+            {cleanup && (
+              <p>
+                {cleanup.candidate_count} candidates · {cleanup.candidate_bytes} bytes
+              </p>
+            )}
+            {cleanup && cleanup.candidate_count > 0 && (
+              <button
+                type="button"
+                onClick={() => runCleanup(false)}
+              >
+                REMOVE {cleanup.candidate_count} ABANDONED TEMP ITEMS
+              </button>
+            )}
+            {cleanup && cleanup.removed.length > 0 && (
+              <small>{cleanup.removed.length} temporary items removed.</small>
+            )}
+            {cleanupError && <small role="alert">{cleanupError}</small>}
           </details>
         </div>
       )}

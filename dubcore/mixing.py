@@ -20,6 +20,7 @@ class DialoguePlacement:
     start_ms: int
     gain_db: float = 0.0
     pan: float = 0.0
+    source_integrated_lufs: float | None = None
 
 
 def _dialogue_pan(channel_layout: str | None, channels: int, position: float = 0.0) -> str:
@@ -75,6 +76,21 @@ def measure_loudness(path: Path, *, ffmpeg: str = "ffmpeg") -> dict[str, float]:
         "integrated_lufs": float(payload["input_i"]),
         "true_peak_dbtp": float(payload["input_tp"]),
         "loudness_range_lu": float(payload["input_lra"]),
+    }
+
+
+def _dialogue_level(placement: DialoguePlacement, *, ffmpeg: str) -> dict[str, object]:
+    quality = analyze_audio_quality(placement.path)
+    integrated_lufs = placement.source_integrated_lufs
+    if integrated_lufs is None:
+        integrated_lufs = measure_loudness(placement.path, ffmpeg=ffmpeg)["integrated_lufs"]
+    return {
+        "path": str(placement.path),
+        "source_integrated_lufs": integrated_lufs,
+        "source_peak_dbfs": quality.peak_dbfs,
+        "applied_gain_db": placement.gain_db,
+        "estimated_output_integrated_lufs": integrated_lufs + placement.gain_db,
+        "pan": placement.pan,
     }
 
 
@@ -161,20 +177,7 @@ def mix_dialogue(
         with suppress(FileNotFoundError):
             os.unlink(temporary_name)
         raise
-    dialogue_levels = []
-    for placement in placements:
-        quality = analyze_audio_quality(placement.path)
-        loudness = measure_loudness(placement.path, ffmpeg=ffmpeg)
-        dialogue_levels.append(
-            {
-                "path": str(placement.path),
-                "source_integrated_lufs": loudness["integrated_lufs"],
-                "source_peak_dbfs": quality.peak_dbfs,
-                "applied_gain_db": placement.gain_db,
-                "estimated_output_integrated_lufs": loudness["integrated_lufs"] + placement.gain_db,
-                "pan": placement.pan,
-            }
-        )
+    dialogue_levels = [_dialogue_level(placement, ffmpeg=ffmpeg) for placement in placements]
     output_loudness = measure_loudness(destination, ffmpeg=ffmpeg)
     dialogue_bus, effects_bus = _render_buses(
         placements,

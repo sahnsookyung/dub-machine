@@ -1,23 +1,16 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 from pathlib import Path
 
-from huggingface_hub import snapshot_download
-
+from dubcore.model_cache import cache_inventory_document, snapshot_inventory
+from dubcore.storage import atomic_write_json, file_sha256, read_json
 from dubcore.worker_protocol import component_catalog, load_model_packs
 
 
-def sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
 def main() -> None:
+    from huggingface_hub import snapshot_download
+
     parser = argparse.ArgumentParser(
         description="Cache exact model revisions for offline inference"
     )
@@ -44,6 +37,17 @@ def main() -> None:
         action="append",
         default=[],
         help="Exact terms digest acknowledged for this cache operation; may be repeated.",
+    )
+    parser.add_argument(
+        "--inventory-output",
+        type=Path,
+        default=Path("projects/model-cache-inventory.json"),
+        help="Write or merge a complete file-hash inventory for cached snapshots.",
+    )
+    parser.add_argument(
+        "--verify-only",
+        action="store_true",
+        help="Require snapshots to exist locally; never contact the model hub.",
     )
     arguments = parser.parse_args()
     manifest, catalog, ownership = component_catalog(arguments.manifest)
@@ -79,6 +83,18 @@ def main() -> None:
             )
     accepted_digests = set(arguments.accept_terms_digest)
     downloaded: set[tuple[str, str]] = set()
+    snapshots: dict[str, dict[str, object]] = {}
+    if arguments.inventory_output.is_file():
+        existing = read_json(arguments.inventory_output)
+        existing_snapshots = existing.get("snapshots", {})
+        if isinstance(existing_snapshots, dict):
+            snapshots.update(
+                {
+                    str(identity): value
+                    for identity, value in existing_snapshots.items()
+                    if isinstance(value, dict)
+                }
+            )
     for component_id, model in selected.items():
         if not model.enabled or model.repository.startswith("local/"):
             continue
@@ -90,20 +106,40 @@ def main() -> None:
         identity = (model.repository, model.revision)
         if identity in downloaded:
             continue
-        path = Path(snapshot_download(repo_id=model.repository, revision=model.revision))
+        path = Path(
+            snapshot_download(
+                repo_id=model.repository,
+                revision=model.revision,
+                local_files_only=arguments.verify_only,
+            )
+        )
         downloaded.add(identity)
         model_file = getattr(model, "model_file", None)
         expected_file_hash = getattr(model, "file_sha256", None)
         if model_file and expected_file_hash:
-            actual = sha256(path / model_file)
+            actual = file_sha256(path / model_file)
             if actual != expected_file_hash:
                 raise SystemExit(
                     f"{component_id} file hash mismatch: expected "
                     f"{expected_file_hash}, got {actual}"
                 )
+        inventory_key = f"{model.repository}@{model.revision}"
+        snapshots[inventory_key] = snapshot_inventory(
+            path,
+            model.repository,
+            model.revision,
+        )
         print(f"{component_id}: {model.repository}@{model.revision} -> {path}")
+    atomic_write_json(
+        arguments.inventory_output,
+        cache_inventory_document(
+            snapshots,
+            manifest_hash=file_sha256(arguments.manifest),
+        ),
+    )
     print(
-        f"Cached {len(downloaded)} exact snapshots for manifest schema {manifest.schema_version}."
+        f"Verified {len(downloaded)} exact snapshots for manifest schema "
+        f"{manifest.schema_version}; inventory: {arguments.inventory_output}."
     )
 
 

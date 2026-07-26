@@ -73,10 +73,12 @@ worker; a resilient adapter may retry once through a disposable process.
 - SQLite migrations are additive and preceded by a verified backup.
 - Render attempts, artifacts, consent grants, glossary/TM records, assisted
   previews, and preview decisions are immutable.
+- Export graph reads use bounded SQLite batches, avoiding per-segment query
+  growth while remaining below SQLite parameter limits.
 - Artifact identity is content/parameters/model/input derived; artifact edges form
   a DAG.
 - Stage runs store request hash, exact model revision, input/output artifacts,
-  status, and failure.
+  status, failure, elapsed time, attempt, and artifact-count metrics.
 - Segment revision is optimistic concurrency control. A stale update returns 409.
 - Synthesis-relevant edits invalidate selected renders; mix-only pan edits
   invalidate only the mix receipt.
@@ -89,12 +91,17 @@ worker; a resilient adapter may retry once through a disposable process.
 
 Legacy `two_stage` and `direct` normalize to their historical implementations.
 Explicit candidate routes are available when installed. `auto` resolves from
-append-only promotion records keyed by language direction and delivery style; in
-the absence of a passing promotion it uses `expressive_vc`.
+append-only route-promotion records keyed by manifest hash, language direction,
+and delivery style; in the absence of a passing promotion it uses
+`expressive_vc`.
 
-The promotion report is a deterministic artifact. It requires at least 120
-held-out lines, three blinded raters per comparison, confidence intervals,
-safety non-inferiority, no OOM, and cancellation/recovery success.
+ASR, alignment, and translation resolve through an independent append-only
+component-promotion registry with the same manifest/language/style scoping. The
+promotion report identifies its subject (`route`, `asr`, `alignment`, or
+`translation`) and candidate/incumbent pair. Every cell independently requires
+at least 120 held-out lines, three blinded raters per line, confidence intervals,
+safety non-inferiority, no OOM, and cancellation/recovery success. A failed cell
+cannot prevent a different passing cell from being promoted.
 
 ## Assisted workflows
 
@@ -116,6 +123,8 @@ receipt embeds both records.
 - Served output paths are revalidated against managed roots.
 - Subprocesses receive argument arrays, never shell fragments.
 - Logs omit transcript/audio/consent contents and environment secrets.
+- Job and runtime lifecycle logs are structured JSON with identifiers, attempts,
+  durations, artifact counts, and typed error classes only.
 - No model or media request uses a hosted inference service.
 
 The workstation is local single-user software, not a network service. Do not bind
@@ -128,6 +137,16 @@ it to an untrusted interface.
 Dialogue and effect/background provenance remain separate through the mix receipt.
 An export without clean M&E or an approved assisted residual is labeled
 best-effort.
+
+Media ingest emits the master, per-channel previews, and source-derived analysis
+audio in one FFmpeg process. Mix analysis reuses a bounded, content-hash-keyed
+loudness cache; changed audio necessarily produces a cache miss.
+
+Abandoned storage maintenance is an explicit two-step operation: the API first
+returns a dry-run inventory, and deletion requires a separate confirmed request.
+Only hidden staging/temp names older than 24 hours are eligible. Registered
+artifact paths, descendants containing registered artifacts, symlinks, recent
+paths, and paths outside the managed root are rejected.
 
 ## Extension policy
 

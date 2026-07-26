@@ -1,19 +1,25 @@
 from __future__ import annotations
 
 import csv
+import io
 import json
 import math
+import platform
 import statistics
+import sys
 import time
+from collections import Counter
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from dubcore.config import Settings
 from dubcore.models import LanguageCode, ResolvedRenderRoute
 from dubcore.pipeline import DubbingPipeline, LineDubbingRequest, build_dependencies
-from dubcore.storage import atomic_write_json, read_json
+from dubcore.provenance import canonical_json_hash
+from dubcore.storage import atomic_write_json, atomic_write_text, file_sha256, read_json
 from dubcore.translation import TranslationContext
 
 
@@ -54,6 +60,7 @@ class BenchmarkCorpus(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
     name: str
     cases: list[BenchmarkCase] = Field(min_length=1)
+    routes_under_test: list[ResolvedRenderRoute] = Field(default_factory=list)
 
 
 BenchmarkTier = Literal["smoke", "development", "held_out"]
@@ -92,27 +99,53 @@ def validate_tier_corpus(corpus: BenchmarkCorpus, tier: BenchmarkTier) -> None:
             errors.append(
                 "development corpus is missing conditions: " + ", ".join(sorted(missing_conditions))
             )
+    duplicate_ids = sorted(
+        case_id for case_id, count in Counter(case.id for case in corpus.cases).items() if count > 1
+    )
+    if duplicate_ids:
+        errors.append("case ids must be unique: " + ", ".join(duplicate_ids))
+    for route in corpus.routes_under_test:
+        missing_route_pairs = ALL_LANGUAGE_PAIRS - {
+            (case.source_language, case.target_language)
+            for case in corpus.cases
+            if route in case.routes
+        }
+        if missing_route_pairs:
+            errors.append(
+                f"{route} is missing language directions: "
+                + ", ".join(f"{source}-{target}" for source, target in sorted(missing_route_pairs))
+            )
     if errors:
         raise ValueError("benchmark tier is incomplete: " + "; ".join(errors))
 
 
-class PromotionObservation(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
+PromotionSubject = Literal["route", "asr", "alignment", "translation"]
 
-    line_id: str
-    rater_id: str
+
+class PromotionObservation(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
+
+    line_id: str = Field(min_length=1, max_length=200)
+    rater_id: str = Field(min_length=1, max_length=200)
     source_language: LanguageCode
     target_language: LanguageCode
-    delivery_label: str
-    incumbent_route: str
-    candidate_route: str
+    delivery_label: str = Field(min_length=1, max_length=100)
+    subject: PromotionSubject = "route"
+    incumbent_route: str = Field(min_length=1, max_length=200)
+    candidate_route: str = Field(min_length=1, max_length=200)
     preference: Literal["candidate", "incumbent", "tie"]
-    primary_delta: float
-    meaning_delta: float
-    actor_identity_delta: float
+    primary_delta: float = Field(ge=-4, le=4)
+    meaning_delta: float = Field(ge=-4, le=4)
+    actor_identity_delta: float = Field(ge=-4, le=4)
     safety_passed: bool = True
     oom: bool = False
     cancellation_recovery_passed: bool = True
+
+    @model_validator(mode="after")
+    def distinct_candidates(self) -> PromotionObservation:
+        if self.incumbent_route == self.candidate_route:
+            raise ValueError("incumbent and candidate must differ")
+        return self
 
 
 def _wilson_interval(
@@ -145,11 +178,32 @@ def evaluate_promotion_observations(
     observations: list[PromotionObservation],
     *,
     minimum_raters_per_line: int = 3,
+    minimum_lines_per_cell: int = 120,
     noninferiority_margin: float = 0.0,
 ) -> dict[str, Any]:
-    grouped: dict[tuple[str, str, str, str, str], list[PromotionObservation]] = {}
+    if minimum_raters_per_line < 1:
+        raise ValueError("minimum_raters_per_line must be positive")
+    if minimum_lines_per_cell < 1:
+        raise ValueError("minimum_lines_per_cell must be positive")
+    seen: set[tuple[str, str, str, str, str, str, str, str]] = set()
+    duplicates: list[tuple[str, str, str, str, str, str, str, str]] = []
+    grouped: dict[tuple[str, str, str, str, str, str], list[PromotionObservation]] = {}
     for observation in observations:
+        observation_key = (
+            observation.subject,
+            observation.source_language,
+            observation.target_language,
+            observation.delivery_label,
+            observation.incumbent_route,
+            observation.candidate_route,
+            observation.line_id,
+            observation.rater_id,
+        )
+        if observation_key in seen:
+            duplicates.append(observation_key)
+        seen.add(observation_key)
         key = (
+            observation.subject,
             observation.source_language,
             observation.target_language,
             observation.delivery_label,
@@ -157,9 +211,13 @@ def evaluate_promotion_observations(
             observation.candidate_route,
         )
         grouped.setdefault(key, []).append(observation)
+    if duplicates:
+        raise ValueError(
+            "duplicate blinded observations are not allowed for the same line, rater, and cell"
+        )
     cells: list[dict[str, Any]] = []
     for key, values in sorted(grouped.items()):
-        source, target, delivery, incumbent, candidate = key
+        subject, source, target, delivery, incumbent, candidate = key
         raters_by_line: dict[str, set[str]] = {}
         for value in values:
             raters_by_line.setdefault(value.line_id, set()).add(value.rater_id)
@@ -175,8 +233,14 @@ def evaluate_promotion_observations(
         meaning_ci = _mean_interval([value.meaning_delta for value in values])
         identity_ci = _mean_interval([value.actor_identity_delta for value in values])
         reasons: list[str] = []
+        if len(raters_by_line) < minimum_lines_per_cell:
+            reasons.append(
+                f"comparison cell requires at least {minimum_lines_per_cell} untouched lines"
+            )
         if under_rated:
-            reasons.append("fewer than three blinded raters for one or more lines")
+            reasons.append(
+                f"fewer than {minimum_raters_per_line} blinded raters for one or more lines"
+            )
         if preference_ci[0] <= 0.5:
             reasons.append("pairwise-preference 95% lower confidence bound is not above 50%")
         if primary_ci[0] <= 0:
@@ -193,11 +257,14 @@ def evaluate_promotion_observations(
             reasons.append("cancellation or recovery failed")
         cells.append(
             {
+                "subject": subject,
                 "source_language": source,
                 "target_language": target,
                 "delivery_label": delivery,
                 "incumbent_route": incumbent,
                 "candidate_route": candidate,
+                "incumbent_id": incumbent,
+                "candidate_id": candidate,
                 "line_count": len(raters_by_line),
                 "rating_count": len(values),
                 "pairwise_preference": candidate_wins / max(1, len(decisive)),
@@ -210,15 +277,13 @@ def evaluate_promotion_observations(
             }
         )
     unique_lines = {observation.line_id for observation in observations}
-    global_reasons = []
-    if len(unique_lines) < 120:
-        global_reasons.append("held-out comparison requires at least 120 untouched lines")
     return {
         "schema_version": 1,
-        "passed": bool(cells) and not global_reasons and all(cell["passed"] for cell in cells),
+        "passed": bool(cells) and all(cell["passed"] for cell in cells),
         "minimum_raters_per_line": minimum_raters_per_line,
+        "minimum_lines_per_cell": minimum_lines_per_cell,
         "line_count": len(unique_lines),
-        "reasons": global_reasons,
+        "reasons": [],
         "cells": cells,
     }
 
@@ -326,6 +391,19 @@ def load_benchmark_csv(path: Path) -> list[dict[str, object]]:
         return list(csv.DictReader(handle))
 
 
+def _validate_benchmark_inputs(corpus: BenchmarkCorpus) -> None:
+    missing = sorted(
+        {
+            str(path)
+            for case in corpus.cases
+            for path in (case.source_audio, case.actor_reference)
+            if not path.is_file()
+        }
+    )
+    if missing:
+        raise FileNotFoundError("benchmark inputs are missing: " + ", ".join(missing))
+
+
 def run_benchmark(
     corpus_path: Path,
     output_dir: Path,
@@ -334,133 +412,184 @@ def run_benchmark(
     validate_release: bool = False,
     tier: BenchmarkTier | None = None,
 ) -> dict[str, object]:
+    corpus_path = corpus_path.resolve(strict=True)
     corpus = BenchmarkCorpus.model_validate(read_json(corpus_path))
     if tier is not None:
         validate_tier_corpus(corpus, tier)
     if validate_release:
         validate_release_corpus(corpus)
+    _validate_benchmark_inputs(corpus)
     output_dir.mkdir(parents=True, exist_ok=True)
+    report_path = output_dir / "benchmark-report.json"
+    if report_path.exists():
+        raise FileExistsError(
+            f"benchmark evidence is immutable; choose a new output directory: {report_path}"
+        )
+    started_at = datetime.now(UTC)
+    corpus_sha256 = file_sha256(corpus_path)
+    manifest_sha256 = file_sha256(settings.model_manifest)
     dependencies = build_dependencies(settings)
     pipeline = DubbingPipeline(dependencies)
     rows: list[dict[str, object]] = []
-    for case in corpus.cases:
-        for route in case.routes:
-            if settings.model_backend == "demo" and route == "direct":
-                rows.append(
-                    {
-                        "case_id": case.id,
-                        "source_audio": str(case.source_audio),
-                        "source_text": case.source_text,
-                        "target_text": case.target_text,
-                        "target_duration_ms": case.target_duration_ms,
-                        "actor_id": case.actor_id,
-                        "actor_reference_id": case.actor_reference_id,
-                        "actor_reference": str(case.actor_reference),
-                        "style": case.style,
-                        "route": route,
-                        "status": "skipped",
-                        "error": "direct route is unavailable in demo mode",
-                    }
-                )
-                continue
-            for seed in case.seeds:
-                started = time.monotonic()
-                try:
-                    render = pipeline.render(
-                        LineDubbingRequest(
-                            segment_id=f"benchmark_{case.id}",
-                            source_audio=case.source_audio,
-                            source_language=case.source_language,
-                            target_language=case.target_language,
-                            actor_reference_id=case.actor_reference_id,
-                            actor_reference=case.actor_reference,
-                            output_directory=output_dir / "renders" / case.id / route,
-                            target_duration_ms=case.target_duration_ms,
-                            source_text=case.source_text,
-                            target_text=case.target_text,
-                            route=route,
-                            seed=seed,
-                            target_emphasis_words=case.target_emphasis_words,
-                            context=TranslationContext(
-                                character_relationship=case.relationship or "unspecified",
-                                register=case.register_label,
-                                lip_movement_matters=bool(case.lip_constraints),
-                                lip_constraints=case.lip_constraints,
-                                forbidden_mistranslations=tuple(case.forbidden_terms),
-                                proper_nouns=tuple(case.proper_nouns),
-                            ),
+    try:
+        for case in corpus.cases:
+            source_sha256 = file_sha256(case.source_audio)
+            actor_reference_sha256 = file_sha256(case.actor_reference)
+            for route in case.routes:
+                if settings.model_backend == "demo" and route == "direct":
+                    rows.append(
+                        {
+                            "case_id": case.id,
+                            "source_audio": str(case.source_audio),
+                            "source_sha256": source_sha256,
+                            "source_text": case.source_text,
+                            "target_text": case.target_text,
+                            "target_duration_ms": case.target_duration_ms,
+                            "style": case.style,
+                            "language_pair": f"{case.source_language}-{case.target_language}",
+                            "actor_id": case.actor_id,
+                            "route": route,
+                            "actor_reference_id": case.actor_reference_id,
+                            "actor_reference": str(case.actor_reference),
+                            "actor_reference_sha256": actor_reference_sha256,
+                            "status": "skipped",
+                            "error": "direct route is unavailable in demo mode",
+                        }
+                    )
+                    continue
+                for seed in case.seeds:
+                    started = time.monotonic()
+                    try:
+                        render = pipeline.render(
+                            LineDubbingRequest(
+                                segment_id=f"benchmark_{case.id}",
+                                source_audio=case.source_audio,
+                                source_language=case.source_language,
+                                target_language=case.target_language,
+                                actor_reference_id=case.actor_reference_id,
+                                actor_reference=case.actor_reference,
+                                output_directory=output_dir / "renders" / case.id / route,
+                                target_duration_ms=case.target_duration_ms,
+                                source_text=case.source_text,
+                                target_text=case.target_text,
+                                route=route,
+                                seed=seed,
+                                target_emphasis_words=case.target_emphasis_words,
+                                context=TranslationContext(
+                                    character_relationship=case.relationship or "unspecified",
+                                    register=case.register_label,
+                                    lip_movement_matters=bool(case.lip_constraints),
+                                    lip_constraints=case.lip_constraints,
+                                    forbidden_mistranslations=tuple(case.forbidden_terms),
+                                    proper_nouns=tuple(case.proper_nouns),
+                                ),
+                            )
                         )
-                    )
-                    qa = read_json(render.qa_report_path)
-                    rows.append(
-                        {
-                            "case_id": case.id,
-                            "source_audio": str(case.source_audio),
-                            "source_text": case.source_text,
-                            "target_text": case.target_text,
-                            "target_duration_ms": case.target_duration_ms,
-                            "style": case.style,
-                            "language_pair": f"{case.source_language}-{case.target_language}",
-                            "actor_id": case.actor_id,
-                            "route": route,
-                            "seed": seed,
-                            "actor_reference_id": case.actor_reference_id,
-                            "actor_reference": str(case.actor_reference),
-                            "status": "complete",
-                            "runtime_seconds": round(time.monotonic() - started, 3),
-                            "render_id": render.id,
-                            "output_path": str(render.output_path),
-                            "output_sha256": render.output_sha256,
-                            "translation_candidate": render.translation_candidate.text,
-                            "performance_instruction": render.performance_instruction,
-                            "models": json.dumps(render.models, ensure_ascii=False, sort_keys=True),
-                            "duration_error_percent": qa["duration"]["duration_error_percent"],
-                            "word_error_rate": qa["semantic"]["word_error_rate"],
-                            "f0_correlation": qa["prosody"]["f0_correlation"],
-                            "energy_correlation": qa["prosody"]["energy_correlation"],
-                            "meaning_rating": "",
-                            "performance_rating": "",
-                            "voice_identity_rating": "",
-                            "audio_quality_rating": "",
-                            "passed": qa["passed"],
-                            "error": "",
-                        }
-                    )
-                except Exception as exc:
-                    rows.append(
-                        {
-                            "case_id": case.id,
-                            "source_audio": str(case.source_audio),
-                            "source_text": case.source_text,
-                            "target_text": case.target_text,
-                            "target_duration_ms": case.target_duration_ms,
-                            "style": case.style,
-                            "language_pair": f"{case.source_language}-{case.target_language}",
-                            "actor_id": case.actor_id,
-                            "route": route,
-                            "seed": seed,
-                            "actor_reference_id": case.actor_reference_id,
-                            "actor_reference": str(case.actor_reference),
-                            "status": "failed",
-                            "runtime_seconds": round(time.monotonic() - started, 3),
-                            "error": f"{type(exc).__name__}: {exc}",
-                        }
-                    )
+                        qa = read_json(render.qa_report_path)
+                        rows.append(
+                            {
+                                "case_id": case.id,
+                                "source_audio": str(case.source_audio),
+                                "source_sha256": source_sha256,
+                                "source_text": case.source_text,
+                                "target_text": case.target_text,
+                                "target_duration_ms": case.target_duration_ms,
+                                "style": case.style,
+                                "language_pair": (f"{case.source_language}-{case.target_language}"),
+                                "actor_id": case.actor_id,
+                                "route": route,
+                                "seed": seed,
+                                "actor_reference_id": case.actor_reference_id,
+                                "actor_reference": str(case.actor_reference),
+                                "actor_reference_sha256": actor_reference_sha256,
+                                "status": "complete",
+                                "runtime_seconds": round(time.monotonic() - started, 3),
+                                "render_id": render.id,
+                                "output_path": str(render.output_path),
+                                "output_sha256": render.output_sha256,
+                                "qa_report_sha256": file_sha256(render.qa_report_path),
+                                "translation_candidate": render.translation_candidate.text,
+                                "performance_instruction": render.performance_instruction,
+                                "models": json.dumps(
+                                    render.models, ensure_ascii=False, sort_keys=True
+                                ),
+                                "duration_error_percent": qa["duration"]["duration_error_percent"],
+                                "word_error_rate": qa["semantic"]["word_error_rate"],
+                                "f0_correlation": qa["prosody"]["f0_correlation"],
+                                "energy_correlation": qa["prosody"]["energy_correlation"],
+                                "meaning_rating": "",
+                                "performance_rating": "",
+                                "voice_identity_rating": "",
+                                "audio_quality_rating": "",
+                                "passed": qa["passed"],
+                                "oom": False,
+                                "error": "",
+                            }
+                        )
+                    except Exception as exc:
+                        rows.append(
+                            {
+                                "case_id": case.id,
+                                "source_audio": str(case.source_audio),
+                                "source_sha256": source_sha256,
+                                "source_text": case.source_text,
+                                "target_text": case.target_text,
+                                "target_duration_ms": case.target_duration_ms,
+                                "style": case.style,
+                                "language_pair": (f"{case.source_language}-{case.target_language}"),
+                                "actor_id": case.actor_id,
+                                "route": route,
+                                "seed": seed,
+                                "actor_reference_id": case.actor_reference_id,
+                                "actor_reference": str(case.actor_reference),
+                                "actor_reference_sha256": actor_reference_sha256,
+                                "status": "failed",
+                                "runtime_seconds": round(time.monotonic() - started, 3),
+                                "error_type": type(exc).__name__,
+                                "oom": isinstance(exc, MemoryError)
+                                or "out of memory" in str(exc).casefold(),
+                                "error": f"{type(exc).__name__}: {exc}",
+                            }
+                        )
+    finally:
+        dependencies.close()
+    benchmark_identity = canonical_json_hash(
+        {
+            "corpus_sha256": corpus_sha256,
+            "manifest_sha256": manifest_sha256,
+            "tier": tier,
+            "backend": settings.model_backend,
+            "offline": settings.offline,
+        }
+    )
     report = {
+        "schema_version": 2,
+        "benchmark_identity": benchmark_identity,
         "corpus": corpus.name,
+        "corpus_sha256": corpus_sha256,
         "model_backend": settings.model_backend,
+        "manifest_hash": manifest_sha256,
         "model_manifest": json.loads(settings.model_manifest.read_text(encoding="utf-8")),
+        "runtime": {
+            "python": sys.version,
+            "platform": platform.platform(),
+            "machine": platform.machine(),
+            "offline": settings.offline,
+            "max_worker_memory_gb": settings.max_worker_memory_gb,
+        },
+        "started_at": started_at.isoformat(),
+        "finished_at": datetime.now(UTC).isoformat(),
         "results": rows,
         "tier": tier,
         "tier_corpus_validated": tier is not None,
         "release_corpus_validated": validate_release,
         "release_gate": evaluate_release_rows(rows) if validate_release else None,
     }
-    atomic_write_json(output_dir / "benchmark-report.json", report)
+    atomic_write_json(report_path, report)
     fieldnames = sorted({key for row in rows for key in row})
-    with (output_dir / "benchmark-results.csv").open("w", encoding="utf-8", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=fieldnames)
-        writer.writeheader()
-        writer.writerows(rows)
-    dependencies.close()
+    csv_buffer = io.StringIO(newline="")
+    writer = csv.DictWriter(csv_buffer, fieldnames=fieldnames)
+    writer.writeheader()
+    writer.writerows(rows)
+    atomic_write_text(output_dir / "benchmark-results.csv", csv_buffer.getvalue())
     return report

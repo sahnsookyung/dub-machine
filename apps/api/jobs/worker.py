@@ -7,6 +7,7 @@ import time
 from apps.api.database.store import Store
 from apps.api.services import WorkstationService
 from dubcore.models import JobCancelledError, JobStatus
+from dubcore.observability import log_event
 
 logger = logging.getLogger(__name__)
 
@@ -29,19 +30,33 @@ class LocalWorker:
         self.lease_seconds = lease_seconds
         self.max_attempts = max_attempts
         self._stop = asyncio.Event()
+        self._work_available = asyncio.Event()
 
     def stop(self) -> None:
         self._stop.set()
+        self._work_available.set()
+
+    def wake(self) -> None:
+        """Wake an in-process worker after a job transaction commits."""
+
+        self._work_available.set()
 
     async def run(self) -> None:
         while not self._stop.is_set():
+            # Clear before claiming so an enqueue racing with the query cannot
+            # be lost: the committed job is either claimed now or sets the
+            # event that the idle wait observes below.
+            self._work_available.clear()
             job = await self.store.claim_next_job(
                 lease_timeout_seconds=self.lease_seconds,
                 max_attempts=self.max_attempts,
             )
             if job is None:
                 try:
-                    await asyncio.wait_for(self._stop.wait(), timeout=self.poll_seconds)
+                    await asyncio.wait_for(
+                        self._work_available.wait(),
+                        timeout=self.poll_seconds,
+                    )
                 except TimeoutError:
                     continue
                 continue
@@ -50,7 +65,14 @@ class LocalWorker:
                 name=f"job-heartbeat-{job.id}",
             )
             started = time.monotonic()
-            logger.info("Job %s started (%s, attempt %d)", job.id, job.kind, job.attempt_count)
+            log_event(
+                logger,
+                logging.INFO,
+                "job_started",
+                job_id=job.id,
+                kind=job.kind,
+                attempt=job.attempt_count,
+            )
             try:
                 result = await self.service.handle_job(job)
                 if await self.store.is_cancel_requested(job.id):
@@ -63,7 +85,15 @@ class LocalWorker:
                     expected_attempt_count=job.attempt_count,
                 )
                 if committed:
-                    logger.info("Job %s cancelled after %.2fs", job.id, time.monotonic() - started)
+                    log_event(
+                        logger,
+                        logging.INFO,
+                        "job_cancelled",
+                        job_id=job.id,
+                        kind=job.kind,
+                        attempt=job.attempt_count,
+                        duration_ms=round((time.monotonic() - started) * 1000),
+                    )
                 else:
                     logger.warning("Ignored cancellation from stale job attempt %s", job.id)
             except asyncio.CancelledError:
@@ -87,7 +117,15 @@ class LocalWorker:
                     expected_attempt_count=job.attempt_count,
                 )
                 if committed:
-                    logger.info("Job %s completed after %.2fs", job.id, time.monotonic() - started)
+                    log_event(
+                        logger,
+                        logging.INFO,
+                        "job_completed",
+                        job_id=job.id,
+                        kind=job.kind,
+                        attempt=job.attempt_count,
+                        duration_ms=round((time.monotonic() - started) * 1000),
+                    )
                 else:
                     logger.warning("Ignored completion from stale job attempt %s", job.id)
             finally:

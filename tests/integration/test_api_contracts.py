@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import sys
 import time
 from pathlib import Path
@@ -291,10 +292,11 @@ def test_model_license_benchmark_and_promotion_contracts(tmp_path: Path) -> None
         atomic_write_json(
             report_path,
             {
-                "passed": True,
+                "passed": False,
                 "manifest_hash": manifest_hash,
                 "cells": [
                     {
+                        "subject": "route",
                         "source_language": "ko",
                         "target_language": "en",
                         "delivery_label": "neutral",
@@ -307,6 +309,67 @@ def test_model_license_benchmark_and_promotion_contracts(tmp_path: Path) -> None
         promoted = client.post("/api/route-promotions", json=payload)
         assert promoted.status_code == 201, promoted.text
         assert client.get("/api/route-promotions").json()[0]["route"] == "direct_moss_local"
+
+        component_report = settings.data_root / "benchmarks" / "asr-approved"
+        component_report.mkdir(parents=True)
+        atomic_write_json(
+            component_report / "promotion-report.json",
+            {
+                "passed": True,
+                "manifest_hash": manifest_hash,
+                "cells": [
+                    {
+                        "subject": "asr",
+                        "source_language": "ko",
+                        "target_language": "en",
+                        "delivery_label": "*",
+                        "candidate_id": "asr.qwen3",
+                        "passed": True,
+                    }
+                ],
+            },
+        )
+        component_payload = {
+            "source_language": "ko",
+            "target_language": "en",
+            "delivery_label": "*",
+            "capability": "asr",
+            "component_id": "asr.qwen3",
+            "manifest_hash": manifest_hash,
+            "benchmark_id": "asr-approved",
+        }
+        component_promoted = client.post("/api/component-promotions", json=component_payload)
+        assert component_promoted.status_code == 201, component_promoted.text
+        assert client.get("/api/component-promotions").json()[0]["component_id"] == "asr.qwen3"
+
+
+def test_storage_cleanup_is_preview_first_and_excludes_recent_files(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    settings.prepare()
+    abandoned = settings.data_root / ".render_abandoned-staging"
+    abandoned.mkdir()
+    old_timestamp = time.time() - 48 * 60 * 60
+    os.utime(abandoned, (old_timestamp, old_timestamp))
+    recent = settings.data_root / ".render_recent-staging"
+    recent.mkdir()
+
+    with TestClient(create_app(settings)) as client:
+        preview = client.post(
+            "/api/maintenance/storage-cleanup",
+            json={"dry_run": True, "older_than_hours": 24},
+        )
+        assert preview.status_code == 200
+        assert preview.json()["candidate_count"] == 1
+        assert abandoned.exists()
+
+        removed = client.post(
+            "/api/maintenance/storage-cleanup",
+            json={"dry_run": False, "older_than_hours": 24},
+        )
+        assert removed.status_code == 200
+        assert removed.json()["removed"] == [abandoned.name]
+        assert not abandoned.exists()
+        assert recent.exists()
 
 
 def test_assisted_preview_request_validation(audio_factory, tmp_path: Path, monkeypatch) -> None:

@@ -270,6 +270,7 @@ export interface CapabilityReport {
     }
   >;
   promotions: Array<Record<string, unknown>>;
+  component_promotions: Array<Record<string, unknown>>;
 }
 
 export interface GlossaryEntry {

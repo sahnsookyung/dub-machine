@@ -22,6 +22,8 @@ export default defineConfig({
       reporter: ["text", "html", "lcov"],
       reportsDirectory: "./coverage",
       thresholds: {
+        branches: 90,
+        functions: 90,
         statements: 90,
         lines: 90,
       },

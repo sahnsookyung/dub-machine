@@ -1,6 +1,6 @@
 # Local Open-Source Expressive Dubbing: Implemented Upgrade Plan
 
-Status date: 2026-07-23
+Status date: 2026-07-25
 
 This document is the implementation contract for Dub Machine’s SOTA upgrade. The
 application remains an incremental evolution of the existing FastAPI, React,
@@ -94,15 +94,16 @@ Each derived file is represented by an immutable `Artifact` containing:
 Artifact edges form a content-addressed DAG. Changed inputs or parameters produce
 new IDs; retries with identical semantic inputs reuse the existing artifact.
 `StageRun` records hold request hashes, inputs, outputs, model revision, status,
-timestamps, and typed failure data.
+timestamps, typed failure data, duration, attempt, and output-artifact metrics.
 
 ### SQLite migration
 
-The current additive schema version is 5. Startup makes a verified backup before
-migration. Existing v1–v4 records remain readable. New tables hold artifacts,
+The current additive schema version is 6. Startup makes a verified backup before
+migration. Existing v1–v5 records remain readable. New tables hold artifacts,
 edges, stage runs, consent grants, license acceptance, route promotions,
-glossaries, translation memory, assisted previews, and immutable approval
-decisions. Legacy derived files are lazily backfilled as artifacts.
+component promotions, glossaries, translation memory, assisted previews, and
+immutable approval decisions. Legacy derived files are lazily backfilled as
+artifacts.
 
 ### Consent
 
@@ -122,8 +123,11 @@ Accepted render requests are:
 - Legacy `two_stage` and `direct`
 
 The legacy names preserve their historical behavior. `auto` uses an immutable
-promotion registry and falls back to `expressive_vc`; it never selects an
-unpromoted experimental model.
+route-promotion registry and falls back to `expressive_vc`; it never selects an
+unpromoted experimental model. ASR, alignment, and translation candidates have a
+separate immutable component-promotion registry keyed by manifest hash,
+language direction, and delivery style. A promoted component is resolved only
+inside its passing cell.
 
 Translation is split into a literal pass and a duration-aware adaptation pass.
 Project glossary entries support required terms, proper nouns, and forbidden
@@ -197,13 +201,17 @@ The loopback API provides project/media/segment workflows plus:
 - Artifact and stage lineage inspection.
 - Glossary and translation memory.
 - Model capabilities, license acceptance, and route promotion.
+- Per-cell ASR/alignment/translation component promotion.
 - Benchmark comparison evaluation.
 - Assisted preview creation and approval.
 - Resource/job monitoring and cancellation.
+- Complete job/stage/artifact lineage and dry-run-first abandoned-storage cleanup.
 
 Worker protocol v2 includes handshake/capabilities, request ID, deadline, artifact
 inputs, typed progress snapshots, typed errors, unload, shutdown, timeout recovery,
 and disposable fallback. A cancelled or unhealthy persistent worker is terminated.
+Application and worker lifecycle events are emitted as structured, content-free
+JSON records; dialogue, audio, consent evidence, and secrets are never logged.
 
 Each launch requires a random bearer token. The server binds to loopback, limits
 CORS to configured browser/Tauri origins, and accepts files only from managed
@@ -226,7 +234,9 @@ Automated coverage includes unit, port/manifest, artifact invalidation, route,
 consent, timing, QA, mixing, migration, worker death/timeout/cancellation,
 idempotency, offline, stale revision, token/CORS/path security, React, accessibility,
 browser workflow, and Tauri compilation checks. Real-model tests remain explicitly
-marked and validate cached snapshot hashes.
+marked and validate a complete per-file cached-snapshot inventory before inference.
+Both Python and frontend suites enforce at least 90% statements/lines and
+branch-aware aggregate coverage.
 
 Benchmark tiers are:
 
@@ -236,7 +246,10 @@ Benchmark tiers are:
 - Held-out: at least 120 untouched lines with at least three blinded raters per
   line/comparison.
 
-Promotion is per source language, target language, and delivery style. The
+Promotion is per subject, source language, target language, and delivery style.
+Subjects are synthesis routes, ASR, alignment, and translation. Every proposed
+cell independently requires at least 120 held-out lines and three ratings per
+line; a passing cell can be promoted even when another candidate cell fails. The
 candidate must:
 
 - Have a pairwise-preference 95% lower confidence bound above 50%.
@@ -253,7 +266,8 @@ The engineering implementation and deterministic demo suite do not establish
 speech quality. Before changing defaults or claiming a perceptual release, an
 operator must:
 
-1. Cache every exact model snapshot and verify its hash.
+1. Cache every exact model snapshot, write its complete file inventory, and
+   verify every file hash before running inference.
 2. Run all real-model smoke and development corpora offline.
 3. Freeze an untouched held-out corpus using authorized media and at least three
    consented actors.

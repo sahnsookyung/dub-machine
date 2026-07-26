@@ -201,9 +201,12 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+const renderApp = () =>
+  render(<App jobPollInitialDelayMs={25} jobPollIntervalMs={25} />);
+
 describe("App", () => {
   it("loads workstation state and completes launched jobs", async () => {
-    render(<App />);
+    renderApp();
     await screen.findByRole("heading", { name: "Scene One", level: 1 });
     await screen.findByText("segment editor");
     expect(screen.getByText("media preview")).toBeInTheDocument();
@@ -228,7 +231,7 @@ describe("App", () => {
   });
 
   it("cancels active jobs and surfaces child notices", async () => {
-    render(<App />);
+    renderApp();
     await screen.findByRole("heading", { name: "Scene One", level: 1 });
     fireEvent.click(screen.getByRole("button", { name: "MOCK MEDIA JOB" }));
     expect(screen.getByRole("button", { name: "CANCEL" })).toBeInTheDocument();
@@ -252,17 +255,17 @@ describe("App", () => {
       if (path === "/health") return health;
       throw new Error("load failed");
     });
-    const { unmount } = render(<App />);
+    const { unmount } = renderApp();
     await screen.findByText("Build a dub one performance at a time.");
 
     vi.mocked(api.get).mockRejectedValue(new Error("startup failed"));
     unmount();
-    render(<App />);
+    renderApp();
     await waitFor(() => expect(screen.getByText("startup failed")).toBeInTheDocument());
   });
 
   it("recovers from launch, cancellation, and polling errors", async () => {
-    render(<App />);
+    renderApp();
     await screen.findByRole("heading", { name: "Scene One", level: 1 });
     const editorLaunch = await screen.findByRole("button", { name: "EDITOR LAUNCH" });
     vi.mocked(api.post).mockRejectedValueOnce(new Error("launch failed"));
@@ -276,5 +279,146 @@ describe("App", () => {
 
     vi.mocked(api.get).mockRejectedValueOnce(new Error("poll failed"));
     await screen.findByText("poll failed", {}, { timeout: 2_000 });
+  });
+
+  it.each([
+    [1, "scene complete with 1 failed segment; inspect the job result"],
+    [2, "scene complete with 2 failed segments; inspect the job result"],
+  ])("reports partial scene completion for %i failures", async (count, message) => {
+    vi.mocked(api.post).mockResolvedValueOnce({
+      id: "job_scene",
+      kind: "scene",
+      status: "QUEUED",
+    } as Job);
+    const originalGet = vi.mocked(api.get).getMockImplementation();
+    vi.mocked(api.get).mockImplementation(async (path: string) => {
+      if (path === "/jobs/job_scene") {
+        return {
+          id: "job_scene",
+          kind: "scene",
+          status: "COMPLETE",
+          result: { failed_segments: Array.from({ length: count }, () => ({})) },
+          error: null,
+          cancel_requested: false,
+          attempt_count: 1,
+        } as Job;
+      }
+      if (!originalGet) throw new Error("missing mock");
+      return originalGet(path);
+    });
+    renderApp();
+    await screen.findByRole("heading", { name: "Scene One", level: 1 });
+
+    fireEvent.click(screen.getByRole("button", { name: "INTELLIGENCE LAUNCH" }));
+
+    await screen.findByText(message, {}, { timeout: 2_000 });
+  });
+
+  it("reports cooperative cancellation while a stage is still stopping", async () => {
+    renderApp();
+    await screen.findByRole("heading", { name: "Scene One", level: 1 });
+    fireEvent.click(screen.getByRole("button", { name: "MOCK MEDIA JOB" }));
+    vi.mocked(api.post).mockResolvedValueOnce({
+      id: "job_media",
+      kind: "ingest",
+      status: "RUNNING_INGEST",
+      cancel_requested: true,
+    } as Job);
+
+    fireEvent.click(screen.getByRole("button", { name: "CANCEL" }));
+
+    await screen.findByText(
+      "Cancellation requested; the current model stage will stop at its next boundary.",
+    );
+    expect(screen.getByRole("button", { name: "CANCELLING" })).toBeInTheDocument();
+  });
+
+  it("defaults optional model capabilities to unavailable", async () => {
+    const originalGet = vi.mocked(api.get).getMockImplementation();
+    vi.mocked(api.get).mockImplementation(async (path: string) => {
+      if (path === "/health") return { capabilities: {} } as Health;
+      if (!originalGet) throw new Error("missing mock");
+      return originalGet(path);
+    });
+
+    renderApp();
+
+    await screen.findByRole("heading", { name: "Scene One", level: 1 });
+    expect(screen.getByRole("button", { name: "MOCK LAUNCH" })).toBeInTheDocument();
+  });
+
+  it("shows untitled selected segments without an explicit media or actor binding", async () => {
+    const originalGet = vi.mocked(api.get).getMockImplementation();
+    vi.mocked(api.get).mockImplementation(async (path: string) => {
+      if (path === "/projects/project_1/segments") {
+        return [
+          {
+            ...segments[0],
+            media_id: null,
+            source_text: "",
+            selected_render_id: "render_1",
+            target_actor_id: null,
+          },
+        ] as Segment[];
+      }
+      if (!originalGet) throw new Error("missing mock");
+      return originalGet(path);
+    });
+
+    renderApp();
+
+    await screen.findByText("Untitled dialogue");
+    expect(screen.getByText("●")).toBeInTheDocument();
+    expect(api.get).not.toHaveBeenCalledWith("/actors/null/references");
+  });
+
+  it("tolerates stale media bindings and renders inactive segment rows", async () => {
+    const originalGet = vi.mocked(api.get).getMockImplementation();
+    vi.mocked(api.get).mockImplementation(async (path: string) => {
+      if (path === "/projects/project_1/segments") {
+        return [
+          { ...segments[0], media_id: "missing_media" },
+          {
+            ...segments[0],
+            id: "segment_2",
+            source_text: "다시",
+            start_ms: 1_000,
+            end_ms: 1_800,
+          },
+        ] as Segment[];
+      }
+      if (!originalGet) throw new Error("missing mock");
+      return originalGet(path);
+    });
+
+    renderApp();
+
+    await screen.findByText("기다려");
+    const inactive = screen.getByRole("button", { name: /다시/ });
+    expect(inactive).not.toHaveClass("active");
+  });
+
+  it("surfaces a terminal model error returned by job polling", async () => {
+    const originalGet = vi.mocked(api.get).getMockImplementation();
+    vi.mocked(api.get).mockImplementation(async (path: string) => {
+      if (path === "/jobs/job_1") {
+        return {
+          id: "job_1",
+          kind: "render",
+          status: "FAILED",
+          error: "model failed",
+          cancel_requested: false,
+          attempt_count: 1,
+        } as Job;
+      }
+      if (!originalGet) throw new Error("missing mock");
+      return originalGet(path);
+    });
+    renderApp();
+    await screen.findByRole("heading", { name: "Scene One", level: 1 });
+
+    fireEvent.click(screen.getByRole("button", { name: "MOCK LAUNCH" }));
+
+    await screen.findByText("model failed", {}, { timeout: 2_000 });
   });
 });

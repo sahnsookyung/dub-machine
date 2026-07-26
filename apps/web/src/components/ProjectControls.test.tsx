@@ -144,6 +144,9 @@ describe("project controls", () => {
         "/native/source.wav",
       ),
     );
+    openDialog.mockResolvedValueOnce(null);
+    fireEvent.click(choose[0]);
+    await waitFor(() => expect(openDialog).toHaveBeenCalledTimes(3));
     fireEvent.click(screen.getByRole("button", { name: "Close ingest form" }));
   });
 
@@ -217,7 +220,7 @@ describe("project controls", () => {
   it("launches mix, scene, and export with validated settings", async () => {
     const onLaunch = vi.fn().mockResolvedValue(undefined);
     const onNotice = vi.fn();
-    render(
+    const { rerender } = render(
       <ProjectActions
         projectId="project_1"
         busy={false}
@@ -226,6 +229,22 @@ describe("project controls", () => {
         onLaunch={onLaunch}
         onNotice={onNotice}
       />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "MIX" }));
+    expect(onLaunch).toHaveBeenCalledWith(
+      "/projects/project_1/mix",
+      expect.objectContaining({
+        background_path: null,
+        delivery_profile: "source_match",
+        integrated_lufs: null,
+      }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "PROCESS SCENE" }));
+    await waitFor(() =>
+      expect(onLaunch).toHaveBeenCalledWith(
+        "/projects/project_1/process-scene",
+        expect.objectContaining({ speaker_actor_mapping: {} }),
+      ),
     );
     fireEvent.change(screen.getByLabelText("M&E background path"), {
       target: { value: "/tmp/background.wav" },
@@ -275,5 +294,19 @@ describe("project controls", () => {
     expect(onLaunch).toHaveBeenCalledWith("/projects/project_1/export", {
       media_rights_statement: "Licensed",
     });
+
+    rerender(
+      <ProjectActions
+        projectId="project_1"
+        busy={false}
+        directTtsAvailable={false}
+        mossAvailable={false}
+        onLaunch={onLaunch}
+        onNotice={onNotice}
+      />,
+    );
+    expect(screen.getByRole("option", { name: /Direct Chatterbox · unavailable/ })).toBeDisabled();
+    expect(screen.getByRole("option", { name: /MOSS Local · experimental · unavailable/ })).toBeDisabled();
+    expect(screen.getByRole("option", { name: /MOSS 8B · experimental · unavailable/ })).toBeDisabled();
   });
 });

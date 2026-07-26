@@ -1,13 +1,17 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import shutil
+import time
+from collections import OrderedDict
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 from apps.api.database.store import Store
+from apps.api.jobs.artifacts import JobArtifactRecorder
 from apps.api.schemas import (
     ExportRequest,
     MediaIngestRequest,
@@ -26,6 +30,7 @@ from dubcore.models import (
     Artifact,
     AssistedPreview,
     ConsentGrant,
+    DeliveryLabel,
     DeliveryProfile,
     DiarizationTurn,
     Job,
@@ -34,6 +39,7 @@ from dubcore.models import (
     MediaAsset,
     PerformanceProfile,
     Project,
+    PromotionCapability,
     RenderAttempt,
     Segment,
     StageRun,
@@ -44,6 +50,7 @@ from dubcore.models import (
     TranslationSet,
     utc_now,
 )
+from dubcore.observability import log_event
 from dubcore.pipeline import (
     DubbingPipeline,
     LineDubbingRequest,
@@ -52,7 +59,7 @@ from dubcore.pipeline import (
 )
 from dubcore.prosody import analyze_performance
 from dubcore.provenance import build_artifact, canonical_json_hash
-from dubcore.routing import RouteRegistry
+from dubcore.routing import ComponentRegistry, RouteRegistry
 from dubcore.security import validate_input_path
 from dubcore.storage import atomic_write_json, file_sha256, read_json, safe_component
 from dubcore.translation import (
@@ -70,6 +77,9 @@ from dubcore.worker_protocol import (
     WorkerRequest,
     component_catalog,
 )
+
+logger = logging.getLogger(__name__)
+LOUDNESS_CACHE_SIZE = 512
 
 
 class JobHandlers:
@@ -91,7 +101,9 @@ class JobHandlers:
         self.store = store
         self.project_dir = project_dir
         self.segment_dir = segment_dir
-        self._dependency_cache: dict[tuple[str, str], PipelineDependencies] = {}
+        self.artifacts = JobArtifactRecorder(store, settings.data_root)
+        self._dependency_cache: dict[tuple[str, str, str], PipelineDependencies] = {}
+        self._loudness_cache: OrderedDict[str, dict[str, float]] = OrderedDict()
         self._active_stage_run: StageRun | None = None
         self._active_aux_worker: SubprocessWorker | None = None
 
@@ -103,6 +115,7 @@ class JobHandlers:
             dependencies.close()
             closed.add(id(dependencies))
         self._dependency_cache.clear()
+        self._loudness_cache.clear()
         if self._active_aux_worker is not None:
             self._active_aux_worker.close()
             self._active_aux_worker = None
@@ -116,20 +129,67 @@ class JobHandlers:
         if self._active_aux_worker is not None:
             await asyncio.to_thread(self._active_aux_worker.close)
 
-    def _dependencies_for_project(self, project_id: str) -> PipelineDependencies:
+    def _dependencies_for_project(
+        self,
+        project_id: str,
+        component_overrides: dict[str, str] | None = None,
+    ) -> PipelineDependencies:
         manifest_path = self.project_dir(project_id) / "model-manifest.lock.json"
         if not manifest_path.is_file():
             raise FileNotFoundError(f"project model lock is missing: {manifest_path}")
         manifest_hash = file_sha256(manifest_path)
-        cache_key = (project_id, manifest_hash)
+        override_hash = canonical_json_hash(component_overrides or {})
+        cache_key = (project_id, manifest_hash, override_hash)
         dependencies = self._dependency_cache.get(cache_key)
         if dependencies is None:
-            dependencies = build_dependencies(self.settings, manifest_path)
-            stale_keys = [key for key in self._dependency_cache if key[0] == project_id]
+            dependencies = build_dependencies(
+                self.settings,
+                manifest_path,
+                component_overrides=component_overrides,
+            )
+            stale_keys = [
+                key
+                for key in self._dependency_cache
+                if key[0] == project_id and key[1] != manifest_hash
+            ]
             for stale_key in stale_keys:
                 self._dependency_cache.pop(stale_key).close()
             self._dependency_cache[cache_key] = dependencies
         return dependencies
+
+    async def _dependencies_for_segment(
+        self,
+        segment: Segment,
+        delivery_label: DeliveryLabel | Literal["*"] = "*",
+    ) -> PipelineDependencies:
+        manifest_path = self.project_dir(segment.project_id) / "model-manifest.lock.json"
+        manifest_hash = file_sha256(manifest_path)
+        promotions = [
+            promotion
+            for promotion in await self.store.list_component_promotions()
+            if promotion.manifest_hash == manifest_hash
+        ]
+        registry = ComponentRegistry(promotions)
+        fallbacks: dict[PromotionCapability, str] = {
+            "asr": "asr.whisper",
+            "alignment": "alignment.qwen3",
+            "translation": "translation.qwen3_8b",
+        }
+        overrides = {
+            capability: component_id
+            for capability, fallback in fallbacks.items()
+            if (
+                component_id := registry.resolve(
+                    capability,
+                    fallback,
+                    segment.source_language,
+                    segment.target_language,
+                    delivery_label,
+                )
+            )
+            != fallback
+        }
+        return self._dependencies_for_project(segment.project_id, overrides)
 
     def _analyze_performance(self, path: Path, transcript: Transcript) -> PerformanceProfile:
         return analyze_performance(
@@ -162,17 +222,48 @@ class JobHandlers:
             request_hash=canonical_json_hash(
                 {"kind": job.kind, "entity_id": job.entity_id, "payload": job.payload}
             ),
-            input_artifact_ids=await self._input_artifact_ids(job),
+            input_artifact_ids=await self.artifacts.input_artifact_ids(job),
         )
         await self.store.create_stage_run(stage_run)
         self._active_stage_run = stage_run
+        started = time.monotonic()
+        log_event(
+            logger,
+            logging.INFO,
+            "stage_started",
+            job_id=job.id,
+            stage=job.kind,
+            attempt=job.attempt_count,
+            stage_run_id=stage_run.id,
+        )
         try:
             result = await handler(job)
-            artifacts = await self._record_result_artifacts(job, result, stage_run)
+            artifacts = await self.artifacts.record_result_artifacts(
+                job,
+                result,
+                stage_run,
+                project_id=await self._project_id_for_job(job),
+            )
             await self.store.finish_stage_run(
                 stage_run.id,
                 StageRunStatus.COMPLETE,
                 output_artifact_ids=[artifact.id for artifact in artifacts],
+                metrics={
+                    "duration_ms": round((time.monotonic() - started) * 1000),
+                    "artifact_count": len(artifacts),
+                    "attempt": job.attempt_count,
+                },
+            )
+            log_event(
+                logger,
+                logging.INFO,
+                "stage_completed",
+                job_id=job.id,
+                stage=job.kind,
+                attempt=job.attempt_count,
+                stage_run_id=stage_run.id,
+                duration_ms=round((time.monotonic() - started) * 1000),
+                artifact_count=len(artifacts),
             )
             return {
                 **result,
@@ -181,160 +272,55 @@ class JobHandlers:
             }
         except JobCancelledError as exc:
             await self.store.finish_stage_run(
-                stage_run.id, StageRunStatus.CANCELLED, error=str(exc)
+                stage_run.id,
+                StageRunStatus.CANCELLED,
+                metrics={
+                    "duration_ms": round((time.monotonic() - started) * 1000),
+                    "attempt": job.attempt_count,
+                },
+                error=str(exc),
+            )
+            log_event(
+                logger,
+                logging.WARNING,
+                "stage_cancelled",
+                job_id=job.id,
+                stage=job.kind,
+                attempt=job.attempt_count,
+                stage_run_id=stage_run.id,
+                duration_ms=round((time.monotonic() - started) * 1000),
             )
             raise
         except BaseException as exc:
             await self.store.finish_stage_run(
                 stage_run.id,
                 StageRunStatus.FAILED,
+                metrics={
+                    "duration_ms": round((time.monotonic() - started) * 1000),
+                    "attempt": job.attempt_count,
+                },
                 error=f"{type(exc).__name__}: {exc}",
+            )
+            log_event(
+                logger,
+                logging.ERROR,
+                "stage_failed",
+                job_id=job.id,
+                stage=job.kind,
+                attempt=job.attempt_count,
+                stage_run_id=stage_run.id,
+                duration_ms=round((time.monotonic() - started) * 1000),
+                error_type=type(exc).__name__,
             )
             raise
         finally:
             self._active_stage_run = None
-
-    async def _input_artifact_ids(self, job: Job) -> list[str]:
-        relevant = {
-            "transcribe": {"segment_audio"},
-            "analyze": {"segment_audio", "transcript"},
-            "translate": {"transcript", "performance"},
-            "render": {"segment_audio", "transcript", "performance", "translation_bundle"},
-            "align": {"render_audio", "transcript"},
-            "mix": {"render_audio"},
-            "export": {"mix_audio", "mix_receipt", "render_audio"},
-            "assisted_preview": {"media_master", "media_analysis", "media_dialogue"},
-        }.get(job.kind, set())
-        if not relevant:
-            return []
-        artifacts = await self.store.list_artifacts()
-        matches = [
-            artifact
-            for artifact in artifacts
-            if artifact.kind in relevant
-            and (
-                artifact.metadata.get("entity_id") == job.entity_id
-                or artifact.metadata.get("project_id") == job.entity_id
-            )
-        ]
-        latest: dict[tuple[str, str], Artifact] = {}
-        for artifact in matches:
-            key = (artifact.kind, str(artifact.metadata.get("entity_id", "")))
-            previous = latest.get(key)
-            if previous is None or artifact.created_at > previous.created_at:
-                latest[key] = artifact
-        return sorted(artifact.id for artifact in latest.values())
-
-    async def _record_result_artifacts(
-        self,
-        job: Job,
-        result: dict[str, Any],
-        stage_run: StageRun,
-    ) -> list[Artifact]:
-        existing_ids = result.get("artifact_ids")
-        if isinstance(existing_ids, list) and existing_ids:
-            existing = [
-                artifact
-                for identifier in existing_ids
-                if isinstance(identifier, str)
-                and (artifact := await self.store.get_artifact(identifier)) is not None
-            ]
-            if existing:
-                return existing
-        candidates = self._artifact_paths(job, result)
-        artifacts: list[Artifact] = []
-        for label, path in candidates.items():
-            try:
-                artifact = build_artifact(
-                    path,
-                    managed_root=self.settings.data_root,
-                    kind=self._artifact_kind(job.kind, label, path),
-                    producer=f"job:{job.kind}",
-                    parameters=dict(job.payload),
-                    input_artifact_ids=stage_run.input_artifact_ids,
-                    metadata={
-                        "job_id": job.id,
-                        "entity_id": job.entity_id,
-                        "project_id": await self._project_id_for_job(job),
-                        "label": label,
-                    },
-                )
-                artifacts.append(await self.store.create_artifact(artifact))
-            except (FileNotFoundError, PermissionError):
-                continue
-        return artifacts
 
     async def _project_id_for_job(self, job: Job) -> str:
         if job.kind in {"ingest", "mix", "export", "scene"}:
             return job.entity_id
         segment = await self.store.get_segment(job.entity_id)
         return segment.project_id if segment else ""
-
-    def _artifact_paths(self, job: Job, result: dict[str, Any]) -> dict[str, Path]:
-        paths: dict[str, Path] = {}
-
-        def collect(value: Any, label: str) -> None:
-            if isinstance(value, dict):
-                for key, nested in value.items():
-                    collect(nested, f"{label}.{key}" if label else str(key))
-            elif isinstance(value, list):
-                for index, nested in enumerate(value):
-                    collect(nested, f"{label}.{index}")
-            elif isinstance(value, str) and (
-                label.endswith("path") or "_path" in label or label.endswith("paths")
-            ):
-                candidate = Path(value)
-                if candidate.is_file():
-                    paths[label] = candidate
-
-        collect(result, "")
-        segment_directory = (
-            self.segment_dir_from_id(job.entity_id)
-            if job.kind in {"transcribe", "analyze", "translate", "render", "align"}
-            else None
-        )
-        known = {
-            "transcribe": ("transcript.json",),
-            "analyze": ("performance.json",),
-            "translate": ("translations.json", "translation-bundle.json"),
-            "align": ("alignment.json",),
-        }.get(job.kind, ())
-        if segment_directory:
-            for name in known:
-                path = segment_directory / name
-                if path.is_file():
-                    paths[name] = path
-        return paths
-
-    def segment_dir_from_id(self, segment_id: str) -> Path | None:
-        # Segment lookup is asynchronous; derive only from the managed tree when unambiguous.
-        matches = list(self.settings.data_root.glob(f"*/segments/{segment_id}"))
-        return matches[0] if len(matches) == 1 else None
-
-    @staticmethod
-    def _artifact_kind(job_kind: str, label: str, path: Path) -> str:
-        lowered = f"{label} {path.name}".lower()
-        for needle, kind in (
-            ("translation-bundle", "translation_bundle"),
-            ("translations", "translation_bundle"),
-            ("transcript", "transcript"),
-            ("performance", "performance"),
-            ("alignment", "alignment"),
-            ("qa", "qa_report"),
-            ("receipt", "mix_receipt"),
-            ("final.wav", "render_audio"),
-            ("mix_48k", "mix_audio"),
-            ("manifest", "export_manifest"),
-            ("archive", "export_archive"),
-            ("master_audio", "media_master"),
-            ("analysis_audio", "media_analysis"),
-            ("original", "media_original"),
-        ):
-            if needle in lowered:
-                return kind
-        if job_kind in {"transcribe", "analyze", "translate"} and path.suffix == ".wav":
-            return "segment_audio"
-        return f"{job_kind}_output"
 
     async def _media_for_segment(self, segment: Segment, media_id: str | None):
         selected_media_id = media_id or segment.media_id
@@ -539,7 +525,7 @@ class JobHandlers:
         segment = await self._require_segment(job.entity_id)
         self._validate_expected_revision(job, segment)
         source = await self._segment_audio(segment, job.payload.get("media_id"))
-        dependencies = self._dependencies_for_project(segment.project_id)
+        dependencies = await self._dependencies_for_segment(segment)
         job_transcript_path = source.parent / ".jobs" / f"{safe_component(job.id)}-transcript.json"
         if job_transcript_path.is_file():
             transcript = Transcript.model_validate(read_json(job_transcript_path))
@@ -614,7 +600,7 @@ class JobHandlers:
         segment = await self._require_segment(job.entity_id)
         self._validate_expected_revision(job, segment)
         source = await self._segment_audio(segment, job.payload.get("media_id"))
-        dependencies = self._dependencies_for_project(segment.project_id)
+        dependencies = await self._dependencies_for_segment(segment)
         transcript, segment = await self._load_or_transcribe(segment, source, dependencies)
         performance = await asyncio.to_thread(self._analyze_performance, source, transcript)
         path = source.parent / "performance.json"
@@ -629,9 +615,10 @@ class JobHandlers:
         segment = await self._require_segment(job.entity_id)
         self._validate_expected_revision(job, segment)
         source = await self._segment_audio(segment, job.payload.get("media_id"))
-        dependencies = self._dependencies_for_project(segment.project_id)
+        dependencies = await self._dependencies_for_segment(segment)
         transcript, segment = await self._load_or_transcribe(segment, source, dependencies)
         performance = await asyncio.to_thread(self._analyze_performance, source, transcript)
+        dependencies = await self._dependencies_for_segment(segment, performance.delivery_label)
         context = await self._translation_context(segment)
         translate_bundle = getattr(dependencies.translator, "translate_bundle", None)
         literal_pack = str(job.payload.get("literal_pack", "core"))
@@ -867,7 +854,7 @@ class JobHandlers:
         self._validate_expected_revision(job, segment)
         payload = RenderRequest.model_validate(job.payload)
         source = await self._segment_audio(segment, payload.media_id)
-        dependencies = self._dependencies_for_project(segment.project_id)
+        dependencies = await self._dependencies_for_segment(segment)
         pipeline = DubbingPipeline(dependencies)
         transcript, segment = await self._load_or_transcribe(segment, source, dependencies)
         if (
@@ -905,6 +892,8 @@ class JobHandlers:
             if performance_path.is_file()
             else await asyncio.to_thread(self._analyze_performance, source, transcript)
         )
+        dependencies = await self._dependencies_for_segment(segment, performance.delivery_label)
+        pipeline = DubbingPipeline(dependencies)
         promotions = await self.store.list_route_promotions()
         resolved_route = RouteRegistry(promotions).resolve(
             payload.route,
@@ -1031,8 +1020,11 @@ class JobHandlers:
         )
         stage_run = self._active_stage_run
         if stage_run is not None:
-            render_artifacts = await self._record_result_artifacts(
-                job, render.model_dump(mode="json"), stage_run
+            render_artifacts = await self.artifacts.record_result_artifacts(
+                job,
+                render.model_dump(mode="json"),
+                stage_run,
+                project_id=segment.project_id,
             )
             render = render.model_copy(
                 update={
@@ -1072,7 +1064,10 @@ class JobHandlers:
         if render is None or render.segment_id != job.entity_id:
             raise LookupError("render not found for segment")
         segment = await self._require_segment(job.entity_id)
-        dependencies = self._dependencies_for_project(segment.project_id)
+        delivery_label = "*"
+        if segment.performance_profile_path and segment.performance_profile_path.is_file():
+            delivery_label = self._load_performance(segment.performance_profile_path).delivery_label
+        dependencies = await self._dependencies_for_segment(segment, delivery_label)
         anchors = await asyncio.to_thread(
             dependencies.aligner.align,
             render.output_path,
@@ -1128,31 +1123,35 @@ class JobHandlers:
             and abs(background_probe.duration_ms - media.probe.duration_ms) > 250
         ):
             raise ValueError("the M&E/background duration must match source media within 250 ms")
+        await self._require_render_actors([render for _segment, render in selected])
         placements: list[DialoguePlacement] = []
         receipt_placements: list[dict[str, Any]] = []
         for segment, render in selected:
-            await self._require_render_actor(render)
             if segment.end_ms > background_probe.duration_ms:
                 raise ValueError(f"segment {segment.id} extends beyond the background duration")
+            render_sha256 = file_sha256(render.output_path)
+            render_lufs = (
+                await self._measure_loudness_cached(
+                    render.output_path,
+                    content_sha256=render_sha256,
+                )
+            )["integrated_lufs"]
             gain_db = 0.0
             source_line = self.segment_dir(segment) / "source_16k.wav"
             if source_line.is_file():
                 source_level = (
-                    await asyncio.to_thread(
-                        measure_loudness, source_line, ffmpeg=self.settings.ffmpeg
+                    await self._measure_loudness_cached(
+                        source_line,
+                        content_sha256=file_sha256(source_line),
                     )
                 )["integrated_lufs"]
-                render_level = (
-                    await asyncio.to_thread(
-                        measure_loudness, render.output_path, ffmpeg=self.settings.ffmpeg
-                    )
-                )["integrated_lufs"]
-                gain_db = round(max(-6.0, min(6.0, source_level - render_level)), 2)
+                gain_db = round(max(-6.0, min(6.0, source_level - render_lufs)), 2)
             placement = DialoguePlacement(
                 render.output_path,
                 segment.start_ms,
                 gain_db=gain_db,
                 pan=segment.dialogue_pan,
+                source_integrated_lufs=render_lufs,
             )
             placements.append(placement)
             receipt_placements.append(
@@ -1160,7 +1159,7 @@ class JobHandlers:
                     "segment_id": segment.id,
                     "segment_revision": segment.revision,
                     "render_id": render.id,
-                    "render_sha256": file_sha256(render.output_path),
+                    "render_sha256": render_sha256,
                     "start_ms": segment.start_ms,
                     "gain_db": gain_db,
                     "pan": segment.dialogue_pan,
@@ -1237,12 +1236,43 @@ class JobHandlers:
             "mix_receipt_path": str(receipt_path),
         }
 
-    async def _selected_render_pairs(self, project_id: str) -> list[tuple[Segment, RenderAttempt]]:
+    async def _measure_loudness_cached(
+        self,
+        path: Path,
+        *,
+        content_sha256: str,
+    ) -> dict[str, float]:
+        cached = self._loudness_cache.get(content_sha256)
+        if cached is not None:
+            self._loudness_cache.move_to_end(content_sha256)
+            return cached
+        measured = await asyncio.to_thread(
+            measure_loudness,
+            path,
+            ffmpeg=self.settings.ffmpeg,
+        )
+        self._loudness_cache[content_sha256] = measured
+        if len(self._loudness_cache) > LOUDNESS_CACHE_SIZE:
+            self._loudness_cache.popitem(last=False)
+        return measured
+
+    async def _selected_render_pairs(
+        self,
+        project_id: str,
+        *,
+        segments: list[Segment] | None = None,
+    ) -> list[tuple[Segment, RenderAttempt]]:
         selected: list[tuple[Segment, RenderAttempt]] = []
-        for segment in await self.store.list_segments(project_id):
+        project_segments = (
+            segments if segments is not None else await self.store.list_segments(project_id)
+        )
+        renders = await self.store.get_renders(
+            segment.selected_render_id for segment in project_segments if segment.selected_render_id
+        )
+        for segment in project_segments:
             if not segment.selected_render_id:
                 continue
-            render = await self.store.get_render(segment.selected_render_id)
+            render = renders.get(segment.selected_render_id)
             if render is None or render.segment_id != segment.id:
                 raise ValueError(f"selected render for segment {segment.id} is unavailable")
             if render.segment_revision != segment.revision:
@@ -1266,23 +1296,37 @@ class JobHandlers:
             raise LookupError("project has no media for the selected segments")
         return media
 
-    async def _require_render_actor(self, render: RenderAttempt) -> Actor:
-        reference = await self.store.get_reference(render.actor_reference_id)
-        if reference is None:
-            raise ValueError(f"actor reference for render {render.id} is unavailable")
-        actor = await self.store.get_actor(reference.actor_id)
-        if actor is None:
-            raise PermissionError(f"actor for render {render.id} is unavailable")
-        if render.consent_grant_id:
-            snapshot = await self.store.get_consent_grant(render.consent_grant_id)
-            if snapshot is None:
-                raise PermissionError(f"consent snapshot for render {render.id} is unavailable")
-            return actor
-        if not actor.consent.permits("voice_synthesis", render.created_at):
-            raise PermissionError(
-                f"voice consent did not permit use when render {render.id} was created"
-            )
-        return actor
+    async def _require_render_actors(
+        self,
+        renders: list[RenderAttempt],
+    ) -> dict[str, Actor]:
+        references = await self.store.get_references(
+            render.actor_reference_id for render in renders
+        )
+        actors = await self.store.get_actors(
+            reference.actor_id for reference in references.values()
+        )
+        grants = await self.store.get_consent_grants(
+            render.consent_grant_id for render in renders if render.consent_grant_id
+        )
+        actors_by_render: dict[str, Actor] = {}
+        for render in renders:
+            reference = references.get(render.actor_reference_id)
+            if reference is None:
+                raise ValueError(f"actor reference for render {render.id} is unavailable")
+            actor = actors.get(reference.actor_id)
+            if actor is None:
+                raise PermissionError(f"actor for render {render.id} is unavailable")
+            if render.consent_grant_id:
+                snapshot = grants.get(render.consent_grant_id)
+                if snapshot is None or snapshot.actor_id != actor.id:
+                    raise PermissionError(f"consent snapshot for render {render.id} is unavailable")
+            elif not actor.consent.permits("voice_synthesis", render.created_at):
+                raise PermissionError(
+                    f"voice consent did not permit use when render {render.id} was created"
+                )
+            actors_by_render[render.id] = actor
+        return actors_by_render
 
     async def _active_consent_grant(self, actor: Actor) -> ConsentGrant:
         if actor.active_consent_grant_id:
@@ -1394,13 +1438,13 @@ class JobHandlers:
         exports = project_dir / "exports"
         exports.mkdir(parents=True, exist_ok=True)
         segments = await self.store.list_segments(project.id)
-        selected = await self._selected_render_pairs(project.id)
+        selected = await self._selected_render_pairs(project.id, segments=segments)
         if not selected:
             raise ValueError("select at least one render before export")
         selected_renders = [render for _segment, render in selected]
+        actors_by_render = await self._require_render_actors(selected_renders)
         actors_by_id = {}
-        for render in selected_renders:
-            actor = await self._require_render_actor(render)
+        for actor in actors_by_render.values():
             actors_by_id[actor.id] = actor
         actors = [actors_by_id[actor_id] for actor_id in sorted(actors_by_id)]
         mixed = exports / "mix_48k.wav"
@@ -1420,9 +1464,7 @@ class JobHandlers:
         srt_path = exports / "subtitles.srt"
         write_srt(segments, srt_path)
         manifest_path = exports / "render-manifest.json"
-        all_renders: list[RenderAttempt] = []
-        for segment in segments:
-            all_renders.extend(await self.store.list_renders(segment.id))
+        all_renders = await self.store.list_renders_for_segments(segment.id for segment in segments)
         ratings = await self.store.list_render_ratings(render.id for render in all_renders)
         scene_report_path = project_dir / "scene-processing-report.json"
         scene_failures = (
@@ -1430,31 +1472,28 @@ class JobHandlers:
             if scene_report_path.is_file()
             else []
         )
-        consent_snapshots = []
-        for render in all_renders:
-            if not render.consent_grant_id:
-                continue
-            grant = await self.store.get_consent_grant(render.consent_grant_id)
-            if grant is not None:
-                consent_snapshots.append(grant.model_dump(mode="json"))
+        consent_grants = await self.store.get_consent_grants(
+            render.consent_grant_id for render in all_renders if render.consent_grant_id
+        )
+        consent_snapshots = [
+            consent_grants[render.consent_grant_id].model_dump(mode="json")
+            for render in all_renders
+            if render.consent_grant_id in consent_grants
+        ]
         license_acceptances = [
             acceptance.model_dump(mode="json")
             for acceptance in await self.store.list_license_acceptances()
         ]
-        project_artifacts = [
-            artifact
-            for artifact in await self.store.list_artifacts()
-            if artifact.metadata.get("project_id") == project.id
-        ]
-        stage_runs = []
-        for job_id in sorted(
-            {
-                str(artifact.metadata["job_id"])
-                for artifact in project_artifacts
-                if artifact.metadata.get("job_id")
-            }
-        ):
-            stage_runs.extend(await self.store.list_stage_runs(job_id))
+        project_artifacts = await self.store.list_artifacts(project_id=project.id)
+        stage_runs = await self.store.list_stage_runs_for_jobs(
+            sorted(
+                {
+                    str(artifact.metadata["job_id"])
+                    for artifact in project_artifacts
+                    if artifact.metadata.get("job_id")
+                }
+            )
+        )
         write_render_manifest(
             manifest_path,
             project,
